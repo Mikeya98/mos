@@ -49,15 +49,15 @@ context_switch:
     @   lr 存在最高地址, r4 存在最低地址 (新 sp 指向 r4)
     STMDB   sp!, {r4-r11, lr}
 
-    @ 保存 sp 到 old->sp (offset = 48)
-    STR     sp, [r0, #48]
+    @ 保存 sp 到 old->sp (offset = 56)
+    STR     sp, [r0, #56]
 
     @ ============================================
     @ 3. 恢复新任务上下文
     @ ============================================
 _do_restore:
     @ 加载 new->sp
-    LDR     sp, [r1, #48]
+    LDR     sp, [r1, #56]
 
     @ POP {r4-r11, lr} 从 new 任务的内核栈
     @ LDMIA sp!, {r4-r11, lr}:

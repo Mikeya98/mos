@@ -1868,6 +1868,130 @@ static task_t *create_user(const char *name, void (*entry)(void), u32 prio)
 static const char msg_spawn[] USER_RODATA =
     "[user] u_spawn : running in a recycled address space\n";
 
+/* =========================== alarm 演示 (v0.7 阶段11) =========================== */
+
+static const char msg_al1[] USER_RODATA =
+    "[user] u_alarm : install SIGALRM handler, alarm(1), wait in sigsuspend\n";
+static const char msg_al2[] USER_RODATA =
+    "[user] u_alarm : woke after     = ";
+static const char msg_al3[] USER_RODATA =
+    "[user] u_alarm : si_code        = ";
+static const char msg_al4[] USER_RODATA =
+    "[user] u_alarm : one-shot alarm delivered SIGALRM with SI_ALRM — OK\n";
+static const char msg_al5[] USER_RODATA =
+    "[user] u_alarm : cancel returned remaining seconds = ";
+static const char msg_al6[] USER_RODATA =
+    "[user] u_alarm : cancel worked, no extra signal after 300ms — OK\n";
+static const char msg_al7[] USER_RODATA =
+    "[user] u_alarm : setitimer 200/100ms, three SIGALRM via sigsuspend\n";
+static const char msg_al8[] USER_RODATA =
+    "[user] u_alarm : interval handler hits = ";
+static const char msg_al9[] USER_RODATA =
+    "[user] u_alarm : interval timer OK\n";
+static const char msg_al10[] USER_RODATA =
+    "[user] u_alarm : alarm test FAILED\n";
+
+/*
+ * SIGALRM handler (SA_SIGINFO):
+ *   p[0] = 次数
+ *   p[1] = 信号号
+ *   p[2] = si_code (SI_ALRM)
+ *   p[3] = si_pid  (定时器发的是 0)
+ */
+static void USER_TEXT sig_handler_alrm(int sig, mos_siginfo_t *info)
+{
+    volatile u32 *p = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+    u32 i = p[0];
+
+    p[0] = i + 1u;
+    if (i == 0) {
+        p[1] = (u32)sig;
+        p[2] = info ? (u32)info->si_code : 0xFFFFFFFFu;
+        p[3] = info ? (u32)info->si_pid  : 0xFFFFFFFFu;
+    }
+}
+
+/**
+ * alarm / setitimer 演示。
+ *
+ *   1. alarm(1) 后 sigsuspend: 内核在 tick 里到期时投递 SIGALRM,
+ *      把挂起的任务唤醒; sigsuspend 返回 -EINTR, handler 在返回
+ *      用户态之后执行。检查 si_code = SI_ALRM、等待时长 >= 1000ms。
+ *   2. alarm(2) 后立刻 alarm(0) 取消: 返回剩余秒数, 之后 300ms
+ *      内不应该再收到信号。
+ *   3. setitimer(200, 100) 重复三次: 每次 sigsuspend 等一个
+ *      SIGALRM, 验证重复定时器按间隔连续投递。
+ */
+static void USER_TEXT u_alarm(void)
+{
+    volatile u32 *p = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+    u32 t0, elapsed;
+    s32 r, left;
+    u32 i;
+
+    p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+
+    if (usys_sigaction_ex(SIGALRM, (void (*)(int))sig_handler_alrm,
+                          sig_tramp, SA_SIGINFO, 0) < 0) {
+        SAY(msg_al10);
+        usys_exit(0);
+    }
+
+    /* ---- 1. 一次性 alarm 打断 sigsuspend ---- */
+    SAY(msg_al1);
+    t0 = usys_uptime();
+    (void)usys_alarm(1);
+    r = usys_sigsuspend(0);
+    elapsed = usys_uptime() - t0;
+
+    SAY(msg_al2);
+    say_hex(msg_empty, elapsed, msg_nl);
+    SAY(msg_al3);
+    say_hex(msg_empty, p[2], msg_nl);
+
+    if (r == -EINTR && p[0] == 1u && p[1] == SIGALRM &&
+        p[2] == SI_ALRM && elapsed >= 1000u) {
+        SAY(msg_al4);
+    } else {
+        SAY(msg_al10);
+    }
+
+    /* ---- 2. 取消: 返回剩余秒数, 之后不再发信号 ---- */
+    (void)usys_alarm(2);
+    left = usys_alarm(0);
+
+    SAY(msg_al5);
+    say_hex(msg_empty, (u32)left, msg_nl);
+
+    usys_sleep(300);
+    if (left >= 1 && p[0] == 1u) {
+        SAY(msg_al6);
+    } else {
+        SAY(msg_al10);
+    }
+
+    /* ---- 3. 间隔定时器: 200ms 后第一次, 之后每 100ms 一次 ---- */
+    p[0] = 0;
+    SAY(msg_al7);
+    usys_setitimer(200, 100);
+
+    for (i = 0; i < 3u; i++) {
+        usys_sigsuspend(0);
+    }
+
+    usys_setitimer(0, 0);
+
+    SAY(msg_al8);
+    say_hex(msg_empty, p[0], msg_nl);
+    if (p[0] >= 3u) {
+        SAY(msg_al9);
+    } else {
+        SAY(msg_al10);
+    }
+
+    usys_exit(0);
+}
+
 /** 一个用完就退出的短命用户任务, 用来反复占用/释放地址空间槽位 */
 static void USER_TEXT u_spawn(void)
 {
@@ -1963,6 +2087,19 @@ static void pool_manager(void)
                reclaimed);
     }
 
+    /*
+     * u_alarm 在定时器上阻塞, 会比 pool_mgr 晚结束。等它退出、把
+     * 数据页和栈页还回来之后再做最终统计, 否则这里看到的是
+     * "17/18 槽位、62/64 页框", 看起来像泄漏。
+     */
+    for (i = 0; i < 40u; i++) {
+        if (user_space_free_count() == USER_SPACE_SLOTS &&
+            frame_free_count() == frame_total()) {
+            break;
+        }
+        task_sleep(100);
+    }
+
     printf("[POOL] done — %u of %u slots free, %u of %u frames free\n",
            user_space_free_count(), USER_SPACE_SLOTS,
            frame_free_count(), frame_total());
@@ -1981,7 +2118,7 @@ void user_demo_init(void)
 {
     printf("========================================\n");
     printf("  User Mode Demo (v0.7: fork/COW + exec + wait + lazy ELF + page cache\n");
-    printf("                  + signals/siginfo + sigprocmask/EINTR)\n");
+    printf("                  + signals/siginfo + sigprocmask/EINTR + alarm)\n");
     printf("  user code : %X - %X (shared, read-only)\n",
            (u32)(uintptr_t)&_user_text_start,
            (u32)(uintptr_t)&_user_text_end);
@@ -2026,11 +2163,12 @@ void user_demo_init(void)
      * u_stop 也要 fork, 排在 u_chld 后面 (优先级 4), 等它退出后再跑。
      */
     if (!create_user("u_stop",    u_stop,    4)) return;
+    if (!create_user("u_alarm",   u_alarm,   1)) return;
     if (!create_user("u_demand",  u_demand,  1)) return;
     if (!create_user("u_overflow", u_overflow, 1)) return;
     if (!create_user("u_swap",    u_swap,    1)) return;
 
-    printf("\n[DEMO] 16 user tasks created, each with its own L1 page table\n");
+    printf("\n[DEMO] 17 user tasks created, each with its own L1 page table\n");
 
     /*
      * 回收演示的驱动任务: 内核态, 优先级 30 (只比 IDLE 高)。

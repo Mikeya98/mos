@@ -29,6 +29,7 @@
 #include "mm/vm.h"
 #include "mm/addr_space.h"
 #include "fs/vfs.h"
+#include "drivers/timer.h"
 #include "lib/printf.h"
 #include "lib/irq.h"
 
@@ -758,7 +759,8 @@ u32 user_signal_check(u32 *frame, u32 pc)
            "(frame at %X, sp %X)\n",
            cur->name, sig, value, sender,
            (si_code == SI_QUEUE) ? "queue" :
-           (si_code == SI_CHLD)  ? "chld"  : "kill",
+           (si_code == SI_CHLD)  ? "chld"  :
+           (si_code == SI_ALRM)  ? "alarm" : "kill",
            handler, new_sp, old_sp);
     return handler;
 }
@@ -1126,6 +1128,18 @@ void svc_dispatch(u32 svc_num, u32 *frame)
 
     case SYS_SIGPENDING:
         ret = sys_sigpending(get_current(), frame[FRAME_R0]);
+        break;
+
+    case SYS_ALARM:
+        ret = task_alarm(frame[FRAME_R0]);
+        break;
+
+    case SYS_SETITIMER:
+        ret = task_setitimer(frame[FRAME_R0], frame[FRAME_R1]);
+        break;
+
+    case SYS_UPTIME:
+        ret = (int)timer_get_ticks();   /* TICK_MS = 1, tick 数就是毫秒 */
         break;
 
     default: {

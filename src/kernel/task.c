@@ -45,6 +45,15 @@ extern void fork_return_trampoline(void);
 
 /* 信号投递的内部实现, 定义在文件后半段; 调度器里也要用 */
 static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender, u32 code);
+static int sig_wake_locked(task_t *t, u32 sig);
+
+/*
+ * sched_asm.S 里 context_switch 用写死的偏移读写 old->sp / new->sp。
+ * 往 task_t 中间插字段时必须同步改汇编, 这里用编译期断言兜底:
+ * 偏移对不上直接编译失败, 而不是运行起来莫名其妙地卡死。
+ */
+typedef char task_sp_offset_check[
+    (__builtin_offsetof(task_t, sp) == 56) ? 1 : -1];
 
 /* =========================== 调度器全局变量 =========================== */
 
@@ -661,11 +670,16 @@ s32 task_sleep(u32 ms)
 void sys_tick_handler(void)
 {
     u32 i;
+    u32 now = timer_get_ticks();
 
     for (i = 0; i < tcb_count; i++) {
         task_t *t = tcb_list[i];
 
-        if (t && t->state == TASK_SLEEPING) {
+        if (!t) {
+            continue;
+        }
+
+        if (t->state == TASK_SLEEPING) {
             if (t->sleep_ticks > 0) {
                 t->sleep_ticks--;
                 if (t->sleep_ticks == 0) {
@@ -676,7 +690,105 @@ void sys_tick_handler(void)
                 }
             }
         }
+
+        /*
+         * v0.7 阶段11: alarm / setitimer 到期。
+         *
+         * 到期投递 SIGALRM 并唤醒睡眠/阻塞/挂起的任务 —— 这正是
+         * alarm 能打断 sleep 的原因。SIG_IGN 的连 pending 都不置,
+         * 也不唤醒; 被屏蔽的留在 pending 里, 等解除屏蔽再投递。
+         *
+         * 重复定时器直接按 "现在 + interval" 重装, 而不是累加,
+         * 避免任务被抢占一段时间后补发一串已经过期的信号。
+         */
+        if (t->alarm_tick != 0 && (s32)(now - t->alarm_tick) >= 0) {
+            if (t->alarm_interval != 0) {
+                t->alarm_tick = now + t->alarm_interval;
+            } else {
+                t->alarm_tick = 0;
+            }
+
+            if (t->is_user && !(t->sig_ignore & (1u << SIGALRM))) {
+                if (sig_post_locked(t, SIGALRM, 0, 0, SI_ALRM) == 0) {
+                    sig_wake_locked(t, SIGALRM);
+                }
+            }
+        }
     }
+}
+
+/* =========================== alarm / setitimer (v0.7 阶段11) =========================== */
+
+s32 task_alarm(u32 seconds)
+{
+    task_t *t = current_task;
+    u32 now;
+    s32 remaining = 0;
+
+    if (!t) {
+        return -ESRCH;
+    }
+
+    /* 防止 seconds * 1000 在 u32 里溢出; 一天已经远超演示需要 */
+    if (seconds > 86400u) {
+        seconds = 86400u;
+    }
+
+    ENTER_CRITICAL();
+
+    now = timer_get_ticks();
+
+    /*
+     * 返回值是"上一个 alarm 还剩几秒" (POSIX 语义, 向上取整)。
+     * 已经到期的 alarm 算 0。
+     */
+    if (t->alarm_tick != 0) {
+        s32 left = (s32)(t->alarm_tick - now);
+        if (left > 0) {
+            remaining = (left + (s32)(1000u / TICK_MS) - 1) /
+                        (s32)(1000u / TICK_MS);
+        }
+    }
+
+    t->alarm_interval = 0;
+    if (seconds != 0) {
+        t->alarm_tick = now + seconds * (1000u / TICK_MS);
+    } else {
+        t->alarm_tick = 0;
+    }
+
+    EXIT_CRITICAL();
+    return remaining;
+}
+
+s32 task_setitimer(u32 initial_ms, u32 interval_ms)
+{
+    task_t *t = current_task;
+    u32 now;
+    u32 initial_ticks;
+    u32 interval_ticks;
+
+    if (!t) {
+        return -ESRCH;
+    }
+
+    /* 上限一天, 避免在 u32 里绕回去 */
+    if (initial_ms > 86400000u)  initial_ms  = 86400000u;
+    if (interval_ms > 86400000u) interval_ms = 86400000u;
+
+    initial_ticks  = initial_ms / TICK_MS;
+    interval_ticks = interval_ms / TICK_MS;
+    if (initial_ms != 0 && initial_ticks == 0)  initial_ticks = 1;
+    if (interval_ms != 0 && interval_ticks == 0) interval_ticks = 1;
+
+    ENTER_CRITICAL();
+
+    now = timer_get_ticks();
+    t->alarm_interval = interval_ticks;
+    t->alarm_tick = (initial_ticks != 0) ? (now + initial_ticks) : 0;
+
+    EXIT_CRITICAL();
+    return 0;
 }
 
 /* =========================== 任务子系统初始化 =========================== */
@@ -1102,6 +1214,9 @@ task_t *task_fork(task_t *parent, u32 user_pc, const u32 *parent_frame)
     child->block_obj = NULL;
     child->held_mutex = NULL;
     child->sleep_ticks = 0;
+    /* v0.7 阶段11: alarm 不跨 fork 继承 (POSIX) */
+    child->alarm_tick = 0;
+    child->alarm_interval = 0;
     child->original_priority = parent->priority;
 
     /* 文件描述符表按值复制 (演示版: 不做到"共享文件偏移") */
@@ -1427,6 +1542,61 @@ static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender, u32 code)
     return 0;
 }
 
+/**
+ * @brief  在临界区里唤醒"应该被这条信号打断"的任务 (v0.7 阶段11 抽出)
+ *
+ * 阶段3 的唤醒逻辑原本写在 task_signal_send_info 里。alarm 到期是
+ * 在 tick 中断里投递信号的, 那里不能再走 printf/调度路径, 所以把
+ * "改状态 + 放回就绪队列"单独抽出来共用。
+ *
+ * 只处理用户任务且信号未被屏蔽的情况。它只置 need_resched, 不调用
+ * schedule() —— tick 中断返回时会统一调度, 在调度器内部调用也不会
+ * 递归。
+ *
+ * @return 1 表示真的把任务从阻塞/睡眠里唤醒了
+ */
+static int sig_wake_locked(task_t *t, u32 sig)
+{
+    if (!t->is_user || (t->sig_blocked & (1u << sig))) {
+        return 0;
+    }
+
+    if (t->sig_suspended && t->state == TASK_BLOCKED) {
+        /*
+         * sigsuspend 挂起的任务没有等待队列, 来一条能送达的信号就
+         * 放回就绪队列; 真正的投递在返回用户态前做。
+         */
+        t->sig_suspended = 0;
+        ready_enqueue(t);
+        need_resched = 1;
+        return 1;
+    }
+
+    if (t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) {
+        /*
+         * SIGCHLD 唤醒 wait 不算被打断: 父进程就是来等子进程的,
+         * 这次唤醒正是它要的结果 (阶段9)。其余信号打断阻塞,
+         * 被阻塞的系统调用返回 -EINTR。
+         */
+        if (!(t->wait_active && sig == SIGCHLD)) {
+            t->sig_interrupted = 1;
+        }
+
+        if (t->state == TASK_BLOCKED && t->block_remove) {
+            t->block_remove(t->block_obj, t);
+        }
+        t->sleep_ticks  = 0;
+        t->block_obj    = NULL;
+        t->block_remove = NULL;
+
+        ready_enqueue(t);   /* 内部把 state 改成 TASK_READY */
+        need_resched = 1;
+        return 1;
+    }
+
+    return 0;
+}
+
 /* =========================== 作业控制 (v0.7 阶段10) =========================== */
 
 /*
@@ -1557,38 +1727,8 @@ s32 task_signal_send_info(s32 pid, u32 sig, u32 value, u32 sender, u32 code)
      *
      * 被屏蔽的信号不唤醒, 留在 pending 里等 sigprocmask 解除屏蔽。
      */
-    if (t->is_user && !(t->sig_blocked & (1u << sig))) {
-        if (t->sig_suspended && t->state == TASK_BLOCKED) {
-            /*
-             * v0.7 阶段9: sigsuspend 挂起的任务没有等待队列, 来一条
-             * 能送达的信号就把它放回就绪队列。sigsuspend 醒来后恢复
-             * 旧屏蔽字、返回 -EINTR, 真正的投递在返回用户态时做。
-             */
-            t->sig_suspended = 0;
-            ready_enqueue(t);
-            woke = 1;
-        } else if (t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) {
-            /*
-             * v0.7 阶段9: SIGCHLD 唤醒的 wait 不算被打断。父进程就是
-             * 来等子进程退出的, 这次唤醒正是它要的结果; 如果置
-             * sig_interrupted, task_wait 会先返回 -EINTR 而不是去
-             * 回收僵尸。信号仍在 pending 里, wait 返回用户态后投递。
-             */
-            if (!(t->wait_active && sig == SIGCHLD)) {
-                t->sig_interrupted = 1;
-            }
-
-            if (t->state == TASK_BLOCKED && t->block_remove) {
-                t->block_remove(t->block_obj, t);
-            }
-            t->sleep_ticks  = 0;
-            t->block_obj    = NULL;
-            t->block_remove = NULL;
-
-            ready_enqueue(t);   /* 内部把 state 改成 TASK_READY */
-            woke = 1;
-        }
-
+    if (t->is_user) {
+        woke = sig_wake_locked(t, sig);
         if (woke && current_task && t->priority < current_task->priority) {
             preempt = 1;
         }

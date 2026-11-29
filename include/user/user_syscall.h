@@ -367,4 +367,40 @@ USYS_INLINE s32 usys_sigpending(u32 *set)
     return (s32)r0;
 }
 
+/**
+ * alarm(seconds) — seconds 秒后给当前任务发 SIGALRM (v0.7 阶段11)。
+ *
+ * 返回上一个 alarm 剩余的秒数 (向上取整), 没设置过返回 0。
+ * seconds=0 取消当前的 alarm。alarm 会在到期时把睡眠/阻塞的任务
+ * 唤醒, 所以 sleep() 可能提前返回 -EINTR。
+ */
+USYS_INLINE s32 usys_alarm(u32 seconds)
+{
+    register u32 r0 __asm__("r0") = seconds;
+    __asm__ volatile ("SVC #23" : "+r"(r0) : : "memory", "lr");
+    return (s32)r0;
+}
+
+/**
+ * setitimer(initial_ms, interval_ms) — 毫秒精度的间隔定时器 (v0.7 阶段11)。
+ *
+ * initial_ms 后第一次发 SIGALRM; interval_ms > 0 时之后每隔这么久
+ * 再发一次。setitimer(0, 0) 取消。
+ */
+USYS_INLINE s32 usys_setitimer(u32 initial_ms, u32 interval_ms)
+{
+    register u32 r0 __asm__("r0") = initial_ms;
+    register u32 r1 __asm__("r1") = interval_ms;
+    __asm__ volatile ("SVC #24" : "+r"(r0) : "r"(r1) : "memory", "lr");
+    return (s32)r0;
+}
+
+/** 系统启动以来的毫秒数 (v0.7 阶段11, TICK_MS=1 时 tick 数即毫秒)。 */
+USYS_INLINE u32 usys_uptime(void)
+{
+    register u32 r0 __asm__("r0") = 0;
+    __asm__ volatile ("SVC #25" : "+r"(r0) : : "memory", "lr");
+    return r0;
+}
+
 #endif /* _MOS_USER_SYSCALL_H */

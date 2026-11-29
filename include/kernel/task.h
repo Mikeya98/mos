@@ -45,6 +45,18 @@ typedef struct task_struct {
 
     /* --- 时间 --- */
     u32             sleep_ticks;   /* 剩余睡眠 tick 数 (>0 表示在睡觉) */
+    /*
+     * v0.7 阶段11: alarm / setitimer。
+     *
+     *   alarm_tick      到期时刻 (timer_get_ticks() 的绝对 tick), 0 = 未设置
+     *   alarm_interval  重复间隔 (tick), 0 = 一次性
+     *
+     * 用绝对 tick 而不是倒计数, 是因为 tick 处理只需要比较一次,
+     * 而且重新设置/取消时不用改遍历逻辑。fork 不继承 (POSIX),
+     * exec 保留。
+     */
+    u32             alarm_tick;
+    u32             alarm_interval;
 
     /* --- 上下文 --- */
     u32             sp;            /* 任务栈指针 (被换出时保存 sp 到这里) */
@@ -220,6 +232,26 @@ typedef struct task_struct {
  *   - 创建 IDLE 任务 (优先级 PRIO_IDLE)
  */
 void task_init(void);
+
+/**
+ * @brief  alarm(seconds) — 在 seconds 秒后给当前任务发 SIGALRM (v0.7 阶段11)
+ *
+ * @return 上一个 alarm 剩余的秒数 (向上取整); 没有设置过返回 0
+ *
+ * seconds=0 表示取消。新设置会覆盖旧的 alarm, 但不影响 interval timer
+ * 设置的 alarm_interval —— 两者共用 TCB 里同一组字段, 后设置者生效。
+ */
+s32 task_alarm(u32 seconds);
+
+/**
+ * @brief  setitimer(initial_ms, interval_ms) — 毫秒精度的间隔定时器
+ *
+ * initial_ms 后第一次发 SIGALRM; interval_ms > 0 时之后每隔这么久
+ * 再发一次, 直到用 setitimer(0,0) 取消。
+ *
+ * @return 0 成功, -EINVAL 参数超出范围
+ */
+s32 task_setitimer(u32 initial_ms, u32 interval_ms);
 
 /**
  * @brief  创建一个新任务
