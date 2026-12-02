@@ -288,25 +288,28 @@ prefetch_handler:
      * 现场保存方式和 data_handler 完全一致 —— 取指 fault 时指令还没
      * 执行, 用户寄存器必须原样保留, 才能重新取这条指令。
      *
-     *   SRSFD 把 lr_abt / spsr_abt 压到 SVC 栈 (各 4 字节)
-     *   PUSH {r0-r3, r12, lr} 保存调用者保存寄存器 (C 函数会改)
-     *     [sp + 24] = 故障指令地址
-     *     [sp + 28] = 故障时的 CPSR
-     *   返回时 POP + RFEFD, PC 回到故障指令。
+     * v0.7 阶段12: 补不了页时, C 处理函数会把 SIGSEGV 投递出去并
+     * 返回 handler 地址。所以这里保存完整 r0-r12, 让信号帧拿到现场;
+     * C 返回的 PC 写回 SRSFD 的 lr_abt 槽位, RFE 直接进 handler。
      *
-     * C 处理函数只在"页已经补好"时返回; 其它情况杀任务, 永不返回。
+     *   SRSFD 把 lr_abt / spsr_abt 压到 SVC 栈 (各 4 字节)
+     *   PUSH {r0-r12, lr} 保存完整用户现场 (14 个字)
+     *     [sp + 56] = 故障指令地址 (RFE 的 PC 槽)
+     *     [sp + 60] = 故障时的 CPSR
      */
     SUB     lr, lr, #4
     SRSFD   sp!, #MODE_SVC
     CPS     #MODE_SVC
 
-    PUSH    {r0-r3, r12, lr}
-    LDR     r0, [sp, #24]           @ fault_pc
-    LDR     r1, [sp, #28]           @ spsr_abt
+    PUSH    {r0-r12, lr}
+    MOV     r0, sp                  @ frame = 用户态现场
+    LDR     r1, [sp, #56]           @ fault_pc
+    LDR     r2, [sp, #60]           @ spsr_abt
     BL      prefetch_abort_handler
-    POP     {r0-r3, r12, lr}
+    STR     r0, [sp, #56]           @ 写回 RFE 的 PC 槽 (故障指令或 handler)
+    POP     {r0-r12, lr}
 
-    RFEFD   sp!                     @ 重新取故障指令
+    RFEFD   sp!                     @ 重新取故障指令 / 进入信号 handler
 
 data_handler:
     /*
@@ -315,31 +318,35 @@ data_handler:
      * 阶段6 之后这条路径有两种结局:
      *   1. 缺页: C 处理函数把页框填进页表后返回, 这里 RFE 回到
      *      出错的那条指令重新执行 —— 页已经映射好了, 这次能过;
-     *   2. 非法访问: 处理函数杀掉任务并切换走, 永远不返回。
+     *   2. 非法访问: 挂 SIGSEGV/SIGBUS 并投递, 有 handler 就进 handler,
+     *      没有就按默认动作终止。
      *
      * lr_abt = 故障指令地址 + 8。
      *
      * 栈帧安排 (和 irq_handler 同一种写法):
      *   SRSFD 把 lr_abt / spsr_abt 压到 SVC 栈 (每个 4 字节)
-     *   PUSH {r0-r3, r12, lr} 再压 24 字节, 所以
-     *     [sp + 24] = 故障指令地址
-     *     [sp + 28] = 故障时的 CPSR
+     *   PUSH {r0-r12, lr} 再压 56 字节, 所以
+     *     [sp + 56] = 故障指令地址 (RFE 的 PC 槽)
+     *     [sp + 60] = 故障时的 CPSR
      *   返回时 POP 恢复寄存器, RFEFD 同时恢复 PC 和 CPSR。
      *
      * 出错指令的 r0-r12 一个都不能丢: 缺页返回之后这条指令要原样
-     * 重放, 寄存器被改掉就变成了"执行到一半再执行一次"。
+     * 重放, 寄存器被改掉就变成了"执行到一半再执行一次"。信号投递
+     * 也要求完整现场 —— 信号帧里的 r0-r12 就是从这里来的。
      */
     SUB     lr, lr, #8
     SRSFD   sp!, #MODE_SVC
     CPS     #MODE_SVC
 
-    PUSH    {r0-r3, r12, lr}
-    LDR     r0, [sp, #24]           @ fault_pc
-    LDR     r1, [sp, #28]           @ spsr_abt
+    PUSH    {r0-r12, lr}
+    MOV     r0, sp                  @ frame = 用户态现场
+    LDR     r1, [sp, #56]           @ fault_pc
+    LDR     r2, [sp, #60]           @ spsr_abt
     BL      data_abort_handler
-    POP     {r0-r3, r12, lr}
+    STR     r0, [sp, #56]           @ 写回 RFE 的 PC 槽 (故障指令或 handler)
+    POP     {r0-r12, lr}
 
-    RFEFD   sp!                     @ PC = 故障指令, CPSR 恢复用户态
+    RFEFD   sp!                     @ PC = 故障指令 / handler, CPSR 恢复用户态
 
 irq_handler:
     /*

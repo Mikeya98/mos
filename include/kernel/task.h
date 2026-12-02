@@ -209,6 +209,15 @@ typedef struct task_struct {
     u32             sig_rt_sender[MOS_RT_SIGS][MOS_SIG_MAXPENDING];
     u8              sig_rt_code[MOS_RT_SIGS][MOS_SIG_MAXPENDING];
 
+    /*
+     * v0.7 阶段12: 硬件异常信号的故障地址 (si_addr)。
+     *
+     * 只有 SIGSEGV/SIGBUS 这类内核同步产生的信号会填, kill/sigqueue
+     * 发的普通信号保持 0。和 sender/code 一样, 实时信号每一份单独存。
+     */
+    u32             sig_addr[MOS_NSIG];
+    u32             sig_rt_addr[MOS_RT_SIGS][MOS_SIG_MAXPENDING];
+
     /* --- 程序映像 / 代码页按需装载 (v0.6 阶段12) ---
      * prog_valid=1 表示 0x09000000 窗口由一个 ELF 文件映射, 段表在
      * prog 里。缺页时按页读文件, 页表见 l2_code_phys。
@@ -313,6 +322,21 @@ task_t *task_fork(task_t *parent, u32 user_pc, const u32 *parent_frame);
 
 /** 把当前任务的 SP_usr 保存进 TCB (进入内核时调用) */
 void task_save_user_sp(void);
+
+/**
+ * @brief  给当前任务挂一条同步信号 (v0.7 阶段12)
+ *
+ * 供异常处理路径使用: Data/Prefetch Abort 判定"补不了"之后, 不是
+ * 直接杀任务, 而是先挂一条 SIGSEGV/SIGBUS 并把故障地址填进 si_addr。
+ * 调用者随后用 user_signal_check() 投递 —— 有 handler 就进 handler,
+ * 没有就按默认动作终止。
+ *
+ * 不发唤醒/抢占: 任务正在自己的内核栈上处理异常, 返回用户态时
+ * 会走统一的信号投递点。
+ *
+ * @return 0 成功, -EAGAIN 实时队列满 (异常信号不是实时信号, 不会发生)
+ */
+s32 task_signal_self(u32 sig, u32 value, u32 code, u32 addr);
 
 /* === 调度器 === */
 

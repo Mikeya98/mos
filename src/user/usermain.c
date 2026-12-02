@@ -28,6 +28,7 @@
  *   u_demand   — 按需分页: 数据页/栈页都是第一次访问才分配
  *   u_overflow — 写栈保护页 → 内核判定栈溢出, 杀掉任务
  *   u_swap     — 页框池耗尽 → 把页换出到 swap 区, 再读回来校验
+ *   u_segv     — 异常信号: SIGSEGV 的 si_addr/si_code 与默认终止
  *   u_signal   — 信号: handler 投递 / sigreturn / 默认终止 /
  *                屏蔽字 / 信号唤醒阻塞在 sem_wait 上的任务 (-EINTR)
  */
@@ -63,6 +64,16 @@ static const char msg_stackbad[] USER_RODATA = "[user] u_worker: private stack c
 
 static const char msg_fault1[] USER_RODATA = "[user] u_fault : now reading kernel address 0x00100000 ...\n";
 static const char msg_fault2[] USER_RODATA = "[user] u_fault : still alive — isolation FAILED!\n";
+
+/* 阶段12: 异常信号 SIGSEGV/SIGBUS */
+static const char msg_sv1[] USER_RODATA = "[user] u_segv  : SIGSEGV handler installed (SA_SIGINFO, si_addr)\n";
+static const char msg_sv2[] USER_RODATA = "[user] u_segv  : kernel address caught: si_addr/si_code OK\n";
+static const char msg_sv3[] USER_RODATA = "[user] u_segv  : write to code page caught (SEGV_ACCERR)\n";
+static const char msg_sv4[] USER_RODATA = "[user] u_segv  : jump to unmapped address caught (SEGV_MAPERR)\n";
+static const char msg_sv5[] USER_RODATA = "[user] u_segv  : default action terminated child with -11\n";
+static const char msg_sv6[] USER_RODATA = "[user] u_segv  : handler got WRONG si_addr/si_code\n";
+static const char msg_sv7[] USER_RODATA = "[user] u_segv  : sigaction FAILED\n";
+static const char msg_sv8[] USER_RODATA = "[user] u_segv  : wait returned unexpected status\n";
 
 static const char msg_bad1[]   USER_RODATA = "[user] u_badptr: passing kernel pointer 0x00100000 to sys_write\n";
 static const char msg_bad2[]   USER_RODATA = "[user] u_badptr: rejected with negative errno — pointer check OK\n";
@@ -199,6 +210,90 @@ static void USER_TEXT u_fault(void)
     (void)value;
 
     SAY(msg_fault2);
+    usys_exit(0);
+}
+
+/*
+ * 阶段12: 同步异常信号。
+ *
+ * 四种故障各开一个子进程 (handler 直接 exit, 不能复用一个进程):
+ *   1. 读内核地址        → Data Abort permission fault → SIGSEGV/ACCERR
+ *   2. 写只读代码页      → COW 补不了             → SIGSEGV/ACCERR
+ *   3. 跳到未映射地址    → Prefetch Abort          → SIGSEGV/MAPERR
+ *   4. 恢复默认动作再触发 → 没有 handler, 任务以 -11 终止
+ *
+ * 前三种由 handler 比对 si_addr/si_code, 对得上就 exit(42)。
+ */
+static void USER_TEXT sig_handler_segv(int sig, mos_siginfo_t *info);
+static void USER_TEXT sig_tramp(void);
+
+static void USER_TEXT u_segv(void)
+{
+    volatile u32 *p = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+    s32 child;
+    s32 code;
+
+    SAY(msg_sv1);
+    if (usys_sigaction_ex(SIGSEGV, (void (*)(int))sig_handler_segv,
+                          sig_tramp, SA_SIGINFO, 0) < 0) {
+        SAY(msg_sv7);
+        usys_exit(0);
+    }
+
+    /* ---------- 1. 读内核地址: 权限错误 ---------- */
+    child = usys_fork();
+    if (child == 0) {
+        p[5] = 0x00100000u;
+        p[6] = SEGV_ACCERR;
+        (void)*(volatile u32 *)0x00100000u;
+        usys_exit(1);
+    }
+    if (child < 0) { SAY(msg_sv8); usys_exit(0); }
+    code = 0;
+    usys_wait(child, &code);
+    if (code == 42) SAY(msg_sv2); else SAY(msg_sv6);
+
+    /* ---------- 2. 写只读代码页: COW 失败 ---------- */
+    child = usys_fork();
+    if (child == 0) {
+        p[5] = 0x08000000u;
+        p[6] = SEGV_ACCERR;
+        *(volatile u32 *)0x08000000u = 0;
+        usys_exit(1);
+    }
+    if (child < 0) { SAY(msg_sv8); usys_exit(0); }
+    code = 0;
+    usys_wait(child, &code);
+    if (code == 42) SAY(msg_sv3); else SAY(msg_sv6);
+
+    /* ---------- 3. 跳到未映射地址: 取指失败 ---------- */
+    child = usys_fork();
+    if (child == 0) {
+        void (*bad_entry)(void) = (void (*)(void))0x09080000u;
+
+        /* 程序窗口里没有 ELF 的一页 → 取指 page translation fault */
+        p[5] = 0x09080000u;
+        p[6] = SEGV_MAPERR;
+        bad_entry();            /* ← Prefetch Abort */
+        usys_exit(1);
+    }
+    if (child < 0) { SAY(msg_sv8); usys_exit(0); }
+    code = 0;
+    usys_wait(child, &code);
+    if (code == 42) SAY(msg_sv4); else SAY(msg_sv6);
+
+    /* ---------- 4. 恢复默认动作: SIGSEGV 终止进程 ---------- */
+    child = usys_fork();
+    if (child == 0) {
+        usys_sigaction(SIGSEGV, 0, 0);
+        (void)*(volatile u32 *)0x00100000u;
+        usys_exit(1);
+    }
+    if (child < 0) { SAY(msg_sv8); usys_exit(0); }
+    code = 0;
+    usys_wait(child, &code);
+    if (code == -11) SAY(msg_sv5); else SAY(msg_sv8);
+
     usys_exit(0);
 }
 
@@ -985,6 +1080,31 @@ static void USER_TEXT sig_handler_info(int sig, mos_siginfo_t *info)
     } else {
         p[2] = 0xFFFFFFFFu;
     }
+}
+
+/*
+ * 阶段12: 同步异常信号 handler。
+ *
+ * 父进程在 p[5]/p[6] 里预先写好"期望的 si_addr / si_code", 子进程
+ * 触发故障后 handler 读 siginfo 比对, 一致就以 42 退出, 否则 41。
+ * 用退出码回传结果, 是因为 handler 直接 usys_exit, 父进程 wait 就能
+ * 判断 —— 不需要共享内存。
+ */
+static void USER_TEXT sig_handler_segv(int sig, mos_siginfo_t *info)
+{
+    volatile u32 *p = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+    u32 ok = 1;
+
+    if (sig != SIGSEGV || info == 0) {
+        ok = 0;
+    } else {
+        p[1] = (u32)info->si_code;
+        p[2] = info->si_addr;
+        if (info->si_addr != p[5] || (u32)info->si_code != p[6]) {
+            ok = 0;
+        }
+    }
+    usys_exit(ok ? 42 : 41);
 }
 
 /* 阶段8: SA_RESETHAND 测试用。handler 跑一次就给父进程的信号量加一 */
@@ -2167,8 +2287,14 @@ void user_demo_init(void)
     if (!create_user("u_demand",  u_demand,  1)) return;
     if (!create_user("u_overflow", u_overflow, 1)) return;
     if (!create_user("u_swap",    u_swap,    1)) return;
+    /*
+     * u_segv 要顺序 fork 四个子进程。放在优先级 6: 等前面会 fork 的
+     * 任务 (u_fork/u_wait/u_signal/u_chld/u_stop) 跑完腾出槽位,
+     * 每次 fork 一个、wait 回收一个, 不需要额外的地址空间。
+     */
+    if (!create_user("u_segv",    u_segv,    6)) return;
 
-    printf("\n[DEMO] 17 user tasks created, each with its own L1 page table\n");
+    printf("\n[DEMO] 18 user tasks created, each with its own L1 page table\n");
 
     /*
      * 回收演示的驱动任务: 内核态, 优先级 30 (只比 IDLE 高)。

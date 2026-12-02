@@ -44,7 +44,8 @@ extern void fork_return_trampoline(void);
 #define EXIT_CRITICAL()   __asm__ volatile("CPSIE i" ::: "memory", "cc")
 
 /* 信号投递的内部实现, 定义在文件后半段; 调度器里也要用 */
-static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender, u32 code);
+static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender,
+                           u32 code, u32 addr);
 static int sig_wake_locked(task_t *t, u32 sig);
 
 /*
@@ -487,7 +488,7 @@ void schedule(void)
          */
         if (parent && parent != current_task) {
             sig_post_locked(parent, SIGCHLD, (u32)current_task->exit_code,
-                            current_task->pid, SI_CHLD);
+                            current_task->pid, SI_CHLD, 0);
         }
 
         if (parent && parent->wait_active && parent->state == TASK_BLOCKED &&
@@ -709,7 +710,7 @@ void sys_tick_handler(void)
             }
 
             if (t->is_user && !(t->sig_ignore & (1u << SIGALRM))) {
-                if (sig_post_locked(t, SIGALRM, 0, 0, SI_ALRM) == 0) {
+                if (sig_post_locked(t, SIGALRM, 0, 0, SI_ALRM, 0) == 0) {
                     sig_wake_locked(t, SIGALRM);
                 }
             }
@@ -1195,6 +1196,7 @@ task_t *task_fork(task_t *parent, u32 user_pc, const u32 *parent_frame)
         child->sig_value[i]   = 0;                  /* 待投递的值也不继承 */
         child->sig_sender[i]  = 0;                  /* 阶段8: 发送方同样不继承 */
         child->sig_code[i]    = SI_USER;
+        child->sig_addr[i]    = 0;                  /* 阶段12: 故障地址不继承 */
     }
     for (i = 0; i < MOS_RT_SIGS; i++) {
         u32 k;
@@ -1203,6 +1205,7 @@ task_t *task_fork(task_t *parent, u32 user_pc, const u32 *parent_frame)
         for (k = 0; k < MOS_SIG_MAXPENDING; k++) {
             child->sig_rt_sender[i][k] = 0;
             child->sig_rt_code[i][k]   = SI_USER;
+            child->sig_rt_addr[i][k]   = 0;
         }
     }
     child->sig_pending     = 0;
@@ -1487,7 +1490,8 @@ void task_kill(task_t *t)
  *
  * @return 0 成功, -EAGAIN 实时队列满
  */
-static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender, u32 code)
+static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender,
+                           u32 code, u32 addr)
 {
     /*
      * v0.7 阶段4: 被忽略的信号连 pending 都不置。
@@ -1525,6 +1529,7 @@ static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender, u32 code)
             t->sig_rt_queue[rt][pos]  = value;
             t->sig_rt_sender[rt][pos] = sender;
             t->sig_rt_code[rt][pos]   = (u8)code;
+            t->sig_rt_addr[rt][pos]   = addr;       /* 阶段12: 故障地址 */
         }
         t->sig_count[sig]++;
     } else if (!(t->sig_pending & (1u << sig))) {
@@ -1536,6 +1541,7 @@ static int sig_post_locked(task_t *t, u32 sig, u32 value, u32 sender, u32 code)
         t->sig_value[sig]   = value;
         t->sig_sender[sig]  = sender;
         t->sig_code[sig]    = (u8)code;
+        t->sig_addr[sig]    = addr;             /* 阶段12: 故障地址 */
     }
 
     t->sig_pending |= (1u << sig);
@@ -1654,6 +1660,29 @@ s32 task_signal_send(s32 pid, u32 sig)
     return task_signal_send_info(pid, sig, 0, sender, SI_USER);
 }
 
+/*
+ * v0.7 阶段12: 异常处理路径给自己挂一条同步信号。
+ *
+ * 不走 task_signal_send_info: 那会尝试唤醒/抢占当前任务, 而异常
+ * 处理本来就站在当前任务的内核栈上, 返回用户态之前会统一投递。
+ * 这里只置 pending, 真正的 handler 进入由 exception.c 调用
+ * user_signal_check() 完成。
+ */
+s32 task_signal_self(u32 sig, u32 value, u32 code, u32 addr)
+{
+    s32 ret;
+
+    if (!current_task || sig == 0 || sig >= MOS_NSIG) {
+        return -EINVAL;
+    }
+
+    ENTER_CRITICAL();
+    ret = sig_post_locked(current_task, sig, value, 0, code, addr);
+    EXIT_CRITICAL();
+
+    return ret;
+}
+
 s32 task_signal_queue(s32 pid, u32 sig, u32 value)
 {
     u32 sender = current_task ? current_task->pid : 0;
@@ -1712,7 +1741,7 @@ s32 task_signal_send_info(s32 pid, u32 sig, u32 value, u32 sender, u32 code)
 
     ENTER_CRITICAL();
 
-    ret = sig_post_locked(t, sig, value, sender, code);
+    ret = sig_post_locked(t, sig, value, sender, code, 0);
     if (ret < 0) {
         EXIT_CRITICAL();
         return ret;

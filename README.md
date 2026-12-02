@@ -45,6 +45,7 @@ MOS 是我从零手写的一个实时操作系统内核，跑在 ARM Cortex-A9 �
 - **SIGSTOP / SIGCONT / SIGKILL（v0.7 阶段10）**：`SIGSTOP` 不挂 pending——被停止的任务根本不会返回用户态，置位等于永远等不到投递。投递时直接把目标从就绪队列或信号量等待链表摘出来（`block_remove` 会退还预减的名额），状态置 `TASK_STOPPED`；`SIGCONT` 反向放回就绪队列。`SIGKILL` 要能杀掉已停止的任务：先把它恢复成就绪，`SIGKILL` 留在 pending 里，任务下次从系统调用返回时按默认动作终止，仍走正常的僵尸路径（父进程 wait 能拿到 `-9`，SIGCHLD 的 `si_value` 也是它）。`SIGKILL`/`SIGSTOP` 在 `sigaction` 里返回 `EINVAL`，不可捕获不可忽略。新增 `SYS_SEM_VALUE` 读用户信号量计数，`u_stop` 用它做子进程的"心跳"来验证停止/恢复/杀死三条路径
 - **信号返回模式修复（v0.7 阶段7）**：根因是 SPSR 是 CPU 全局寄存器，不跟任务走。IRQ 在内核态打断时 `spsr_irq` 是 SVC，原来照样投递信号，handler 就会在 SVC 模式执行，`bx lr` 跳回内核、`SIGRETURN` 永不执行，用户 SP 停在信号帧上（表现为跨任务 sigqueue 后 `wait(&code)` 偶尔读回 -1，以及三层嵌套跑飞）。现在 IRQ/SVC 两条返回路径都只在 SPSR 模式位是 USR 时投递；exec 临时改 SPSR_svc 前后关中断，避免被 tick 切走后污染别的任务。`SA_NODEFER` 测试改成 handler 内自排队，稳定跑到三层嵌套；QEMU 连续 10 次 0 失败
 - **信号（v0.7 阶段2）**：`SYS_SIGACTION / KILL / SIGRETURN / GETPPID`。handler 地址存在 TCB 里，kill 只置 pending 位；任务下一次从内核返回用户态时，内核把 r0-r12/PC/SP/LR 压成信号帧放到用户栈上，把用户态 LR 改成用户传入的 tramp，再跳进 handler。handler 返回时 tramp 发 `SIGRETURN`，内核从信号帧恢复现场继续跑。没装 handler 的信号按默认动作终止进程；fork 继承处理函数但清空 pending，exec 全部复位；`u_signal` 演示了 handler 投递、sigreturn 恢复和默认终止（退出码 -12）三种路径
+- **异常信号 SIGSEGV / SIGBUS（v0.7 阶段12）**：Data/Prefetch Abort 不再一律杀任务。补页和写时复制失败时，内核先给当前任务挂一条同步信号，`si_addr` 填 DFAR/IFAR、`si_code` 按 FSR 分类（`SEGV_MAPERR` / `SEGV_ACCERR` / `BUS_ADRALN` / `BUS_ADRERR`），再走统一的信号投递路径：装了 handler 就带着完整 r0-r12 现场进 handler，handler 返回后指令重放（地址没修好会再次陷入，和 POSIX 一致）；没装 handler 或被屏蔽则按默认动作终止。`mos_siginfo_t` 从 4 个字扩到 5 个字，信号帧布局保持兼容。Abort 入口从只保存 r0-r3/r12 改成保存 r0-r12，C 处理函数返回"接下来去哪个 PC"而不是简单的重试标志。`u_segv` 用四个子进程分别验证：读内核地址（ACCERR）、写只读代码页（ACCERR）、跳到未映射页（MAPERR）、恢复默认动作后以 `-11` 终止
 - **alarm / setitimer（v0.7 阶段11）**：TCB 增加 `alarm_tick`（到期绝对 tick）和 `alarm_interval`（0 表示一次性），`alarm(seconds)` 返回上一个 alarm 剩余的秒数，`setitimer(initial_ms, interval_ms)` 提供毫秒精度和重复触发。到期检查放在 tick 处理里，投递 `SIGALRM`（`si_code = SI_ALRM`）并通过新抽出的 `sig_wake_locked()` 唤醒睡眠、阻塞或 `sigsuspend` 挂起的任务——所以 `sleep` 会被 alarm 打断并返回 `-EINTR`。重复定时器按"现在 + interval"重装，任务被抢占一段时间后不会补发一串过期信号；`SIG_IGN` 的信号连 pending 都不置。alarm 不跨 fork 继承。`u_alarm` 验证一次性 alarm 打断 `sigsuspend`（`si_code`、等待时长 >= 1000ms）、`alarm(0)` 取消并返回剩余秒数、`setitimer(200,100)` 连续三次投递。地址空间池随第 17 个 demo 扩到 18 个槽位
 - **系统调用**：SVC 栈帧传参，`SYS_YIELD / EXIT / WRITE / SLEEP / GETPID / SEM_WAIT / SEM_POST / GET_TTBR0 / VM_STATS / FORK / EXEC / WAIT / EXEC_ELF / SIGACTION / KILL / SIGRETURN / GETPPID / SIGPROCMASK / SIGQUEUE / SIGSUSPEND / SIGPENDING / SEM_VALUE / ALARM / SETITIMER / UPTIME`；`copy_from_user` / `copy_to_user` 先代用户补页，再走当前任务的页表检查用户指针（区分读/写权限）
 - **异常恢复**：捕获 Data Abort / Prefetch Abort，打印任务名、故障地址与 DFSR/DFAR，杀掉出错的用户任务后继续调度，系统不宕机
@@ -238,6 +239,10 @@ Starting scheduler...
 | v0.7 阶段6 | sa_mask、SA_NODEFER、嵌套投递现场保护 | ✅ |
 | v0.7 阶段7 | 信号返回模式修复：IRQ/SVC 投递条件、SPSR 临界区、三层嵌套 | ✅ |
 | v0.7 阶段8 | siginfo_t、SA_SIGINFO、SA_RESETHAND、RT 队列满 EAGAIN、fork 寄存器现场修复 | ✅ |
+| v0.7 阶段9 | SIGCHLD / sigsuspend / sigpending，SIGCHLD 默认忽略 | ✅ |
+| v0.7 阶段10 | SIGSTOP / SIGCONT / SIGKILL 作业控制 | ✅ |
+| v0.7 阶段11 | alarm / setitimer，tick 内投递 SIGALRM 并唤醒阻塞任务 | ✅ |
+| v0.7 阶段12 | 异常信号：SIGSEGV/SIGBUS、si_addr/si_code、Abort 返回完整现场 | ✅ |
 | v0.6 | MMU + 用户态 + 权限隔离 + 每任务独立页表 + ASID + 资源回收 + 按需分页 + 页面换出 + fork/COW + exec + ELF 装载 + 僵尸回收（阶段1 开 MMU、2 模式切换、3 隔离/异常恢复、4 TTBR0 切换、5 ASID/reclaim、6 缺页处理、7 swap、8 fork/写时复制、9 exec/重置、10 僵尸/wait、11 真实 ELF、12 代码页按需装载） | ✅ |
 | 下一步 | 多核调度、进程间共享内存、块设备/持久化 | 🔜 |
 

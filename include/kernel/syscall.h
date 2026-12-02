@@ -53,8 +53,10 @@
 #define MOS_NSIG        32
 #define SIGKILL         9       /* 不可捕获、不可忽略 (v0.7 阶段10) */
 #define SIGUSR1         10
+#define SIGSEGV         11      /* 访问非法地址 / 无权限 (v0.7 阶段12) */
 #define SIGUSR2         12
 #define SIGALRM         14      /* alarm / setitimer 到期时由内核发送 (v0.7 阶段11) */
+#define SIGBUS          7       /* 对齐错误 / 总线错误 (v0.7 阶段12) */
 #define SIGCHLD         17      /* 子进程退出时由内核发给父进程 (v0.7 阶段9) */
 #define SIGCONT         18      /* 继续被停止的任务 (v0.7 阶段10) */
 #define SIGSTOP         19      /* 停止任务, 不可捕获/忽略/屏蔽 (v0.7 阶段10) */
@@ -99,27 +101,37 @@
 #define SA_VALID_FLAGS  (SA_NODEFER | SA_SIGINFO | SA_RESETHAND)
 
 /*
- * v0.7 阶段8: 信号发送方信息 (对应 POSIX siginfo_t 里常用的四个字段)。
+ * v0.7 阶段8: 信号发送方信息 (对应 POSIX siginfo_t 里常用的字段)。
  *
- * 不算 si_uid/si_addr 这些 MOS 暂时用不到的东西, 只保留能填对的部分:
  *   si_signo  信号号
- *   si_code   SI_USER (kill) / SI_QUEUE (sigqueue)
- *   si_pid    发送者 pid
+ *   si_code   SI_USER (kill) / SI_QUEUE (sigqueue) / SEGV_* (硬件异常)
+ *   si_pid    发送者 pid; 内核同步异常填 0
  *   si_value  sigqueue 携带的值, kill 发的是 0
+ *   si_addr   硬件异常 (SIGSEGV/SIGBUS) 的故障地址 (v0.7 阶段12)
  *
  * 结构体压在信号帧里 (见 syscall.c 的布局), SA_SIGINFO 时 handler 的
  * 第二个参数指向它。普通 handler 仍然只从 r1 拿 si_value。
+ *
+ * si_code 的正负号在 POSIX 里有意义: 正数表示 "内核/硬件产生",
+ * 负数表示 "用户态进程发送"。SI_USER/SI_QUEUE 按 Linux 的取值是
+ * 0/1, SEGV_MAPERR/SEGV_ACCERR 是 1/2 —— 撞号没关系, 接收方是
+ * 按信号号解释 si_code 的。
  */
 #define SI_USER         0
 #define SI_QUEUE        1
 #define SI_CHLD         2       /* 子进程退出 (v0.7 阶段9) */
 #define SI_ALRM         3       /* 定时器到期 (v0.7 阶段11) */
+#define SEGV_MAPERR     1       /* 地址没有映射 (v0.7 阶段12) */
+#define SEGV_ACCERR     2       /* 有映射但无访问权限 (v0.7 阶段12) */
+#define BUS_ADRALN      1       /* 对齐错误 (v0.7 阶段12) */
+#define BUS_ADRERR      2       /* 不存在的物理地址 (v0.7 阶段12) */
 
 typedef struct {
     u32 si_signo;
     s32 si_code;
     s32 si_pid;
     u32 si_value;
+    u32 si_addr;
 } mos_siginfo_t;
 
 /* POSIX 习惯的别名 */

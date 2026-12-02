@@ -240,8 +240,8 @@ static int sys_vm_stats(void *uout)
  *   [15]     魔数 (sigreturn 校验用)
  *   [16]     被打断时的用户 LR
  *   [17]     进入 handler 前的屏蔽字
- *   [18..21] mos_siginfo_t (signo / code / pid / value)
- *   [22..23] 保留, 以后放 ucontext 或 si_addr
+ *   [18..22] mos_siginfo_t (signo / code / pid / value / addr)
+ *   [23]     保留, 以后放 ucontext
  *
  * 为什么 LR 也要存: LR 是 banked 寄存器, 进入 handler 时内核把它改成
  * tramp, 原值不存下来就恢复不了。
@@ -262,7 +262,7 @@ static int sys_vm_stats(void *uout)
  * 第二个参数就是 new_sp + SIG_FRAME_SI * 4。
  */
 #define SIG_FRAME_SI      18
-#define SIG_FRAME_SI_WORDS 4
+#define SIG_FRAME_SI_WORDS 5    /* 阶段12: 加 si_addr */
 
 static int user_code_addr_ok(u32 addr)
 {
@@ -317,6 +317,7 @@ static int sys_sigaction_ex(task_t *cur, u32 sig, u32 handler, u32 tramp,
         cur->sig_value[sig]   = 0;              /* v0.7 阶段5: 值一起丢掉 */
         cur->sig_sender[sig]  = 0;              /* v0.7 阶段8: 发送方一起清 */
         cur->sig_code[sig]    = SI_USER;
+        cur->sig_addr[sig]    = 0;              /* v0.7 阶段12: 故障地址 */
         if (sig >= MOS_SIGRTMIN && sig <= MOS_SIGRTMAX) {
             cur->sig_rt_head[sig - MOS_SIGRTMIN] = 0;
         }
@@ -566,6 +567,7 @@ u32 user_signal_check(u32 *frame, u32 pc)
     u32 value = 0;
     u32 sender = 0;
     u32 si_code = SI_USER;
+    u32 si_addr = 0;
     u32 flags = 0;
     u32 kframe[SIG_FRAME_WORDS];
     u32 i;
@@ -625,14 +627,17 @@ u32 user_signal_check(u32 *frame, u32 pc)
             value   = cur->sig_rt_queue[rt][pos];
             sender  = cur->sig_rt_sender[rt][pos];
             si_code = cur->sig_rt_code[rt][pos];
+            si_addr = cur->sig_rt_addr[rt][pos];
             cur->sig_rt_head[rt] = (u8)((head + 1u) % MOS_SIG_MAXPENDING);
         } else {
             value   = cur->sig_value[sig];
             sender  = cur->sig_sender[sig];
             si_code = cur->sig_code[sig];
+            si_addr = cur->sig_addr[sig];
             cur->sig_value[sig]  = 0;
             cur->sig_sender[sig] = 0;
             cur->sig_code[sig]   = SI_USER;
+            cur->sig_addr[sig]   = 0;
         }
 
         /*
@@ -688,6 +693,7 @@ u32 user_signal_check(u32 *frame, u32 pc)
     kframe[SIG_FRAME_SI + 1] = si_code;
     kframe[SIG_FRAME_SI + 2] = sender;
     kframe[SIG_FRAME_SI + 3] = value;
+    kframe[SIG_FRAME_SI + 4] = si_addr;     /* 阶段12: 故障地址 */
     for (i = SIG_FRAME_SI + SIG_FRAME_SI_WORDS; i < SIG_FRAME_WORDS; i++) {
         kframe[i] = 0;
     }
@@ -758,9 +764,11 @@ u32 user_signal_check(u32 *frame, u32 pc)
     printf("[SIG] %s: sig %u val %X from %u (%s) → handler %X "
            "(frame at %X, sp %X)\n",
            cur->name, sig, value, sender,
-           (si_code == SI_QUEUE) ? "queue" :
-           (si_code == SI_CHLD)  ? "chld"  :
-           (si_code == SI_ALRM)  ? "alarm" : "kill",
+           (sig == SIGSEGV) ? "segv" :
+           (sig == SIGBUS)  ? "bus"  :
+           (sig == SIGCHLD) ? "chld" :
+           (sig == SIGALRM) ? "alarm" :
+           (si_code == SI_QUEUE) ? "queue" : "kill",
            handler, new_sp, old_sp);
     return handler;
 }
@@ -943,6 +951,7 @@ void svc_dispatch(u32 svc_num, u32 *frame)
                 cur->sig_value[si]   = 0;
                 cur->sig_sender[si]  = 0;
                 cur->sig_code[si]    = SI_USER;
+                cur->sig_addr[si]    = 0;
             }
             for (si = 0; si < MOS_RT_SIGS; si++) {
                 u32 k;
@@ -951,6 +960,7 @@ void svc_dispatch(u32 svc_num, u32 *frame)
                 for (k = 0; k < MOS_SIG_MAXPENDING; k++) {
                     cur->sig_rt_sender[si][k] = 0;
                     cur->sig_rt_code[si][k]   = SI_USER;
+                    cur->sig_rt_addr[si][k]   = 0;
                 }
             }
             cur->sig_pending = 0;
@@ -1060,6 +1070,7 @@ void svc_dispatch(u32 svc_num, u32 *frame)
                 cur->sig_value[si]   = 0;
                 cur->sig_sender[si]  = 0;
                 cur->sig_code[si]    = SI_USER;
+                cur->sig_addr[si]    = 0;
             }
             for (si = 0; si < MOS_RT_SIGS; si++) {
                 u32 k;
@@ -1068,6 +1079,7 @@ void svc_dispatch(u32 svc_num, u32 *frame)
                 for (k = 0; k < MOS_SIG_MAXPENDING; k++) {
                     cur->sig_rt_sender[si][k] = 0;
                     cur->sig_rt_code[si][k]   = SI_USER;
+                    cur->sig_rt_addr[si][k]   = 0;
                 }
             }
             cur->sig_pending = 0;
