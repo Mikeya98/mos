@@ -87,9 +87,10 @@
  *             屏蔽当前信号, 同一个信号可以嵌套投递
  *
  * v0.7 阶段8 增加两位:
- *   SA_SIGINFO    handler 原型变成 handler(sig, siginfo_t *, void *),
+ *   SA_SIGINFO    handler 原型变成 handler(sig, siginfo_t *, ucontext_t *),
  *                 第二个参数指向信号帧里的 mos_siginfo_t, 第三个参数
- *                 目前固定为 0 (没有实现 ucontext)。
+ *                 指向信号帧里的 mos_ucontext_t (v0.7 阶段13)。
+ *                 修改 uc_mcontext 里的寄存器/PC/SP, SIGRETURN 时会生效。
  *   SA_RESETHAND  handler 进入后处置方式复位成默认动作。同一个实时
  *                 信号还有排队副本时, 从第二份开始按默认动作终止。
  *
@@ -133,6 +134,43 @@ typedef struct {
     u32 si_value;
     u32 si_addr;
 } mos_siginfo_t;
+
+/*
+ * v0.7 阶段13: ucontext —— SA_SIGINFO handler 的第三个参数。
+ *
+ * 内核在压信号帧的同时, 在后面追加一块 mos_ucontext_t, handler 拿到的
+ * 指针就指向它。uc_mcontext 是"被打断那一刻"的完整现场:
+ *
+ *   r[0..12]  通用寄存器
+ *   pc        被打断的指令地址 (Data Abort 时就是 fault 指令)
+ *   sp        用户栈指针
+ *   lr        用户态返回地址
+ *
+ * handler 可以改这些字段, SIGRETURN 会按修改后的值恢复现场:
+ *   - pc += 4    跳过一条会故障的指令 (空指针保护、探测访问)
+ *   - pc = ...   从 handler 里"恢复"到别的地方继续执行
+ *   - r[0] = ... 给故障指令的返回值填一个哨兵
+ *
+ * 限制:
+ *   - uc_sigmask 是进入 handler 前屏蔽字的快照; SIGRETURN 恢复屏蔽字
+ *     仍以内核保存的旧屏蔽字为准, 改这里不影响返回值。
+ *   - uc_link 和栈字段保留, 暂不支持 makecontext/swapcontext。
+ *   - uc_mcontext.sp 只在用户栈区间内才接受, pc 只接受用户代码区,
+ *     越界值会被忽略并退回信号帧里的原值。
+ */
+#define UC_FLAGS_MCONTEXT  1u
+
+typedef struct {
+    u32 uc_flags;           /* UC_FLAGS_MCONTEXT = uc_mcontext 有效 */
+    u32 uc_link;            /* 保留 */
+    u32 uc_sigmask;         /* handler 期间的屏蔽字快照 */
+    struct {
+        u32 r[13];          /* r0 - r12 */
+        u32 pc;
+        u32 sp;
+        u32 lr;
+    } uc_mcontext;
+} mos_ucontext_t;
 
 /* POSIX 习惯的别名 */
 #define SIGRTMIN        MOS_SIGRTMIN

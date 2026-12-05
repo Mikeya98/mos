@@ -233,7 +233,7 @@ static int sys_vm_stats(void *uout)
 /* =========================== 信号 (v0.7 阶段2) =========================== */
 
 /*
- * 信号帧压在用户栈上, 布局 (24 个字, 96 字节):
+ * 信号帧压在用户栈上, 布局 (v0.7 阶段13: 43 个字 = 172 字节):
  *   [0..12]  r0-r12
  *   [13]     被打断的用户 PC
  *   [14]     被打断时的用户 SP
@@ -241,13 +241,20 @@ static int sys_vm_stats(void *uout)
  *   [16]     被打断时的用户 LR
  *   [17]     进入 handler 前的屏蔽字
  *   [18..22] mos_siginfo_t (signo / code / pid / value / addr)
- *   [23]     保留, 以后放 ucontext
+ *   [23]     ucontext 指针 (SA_SIGINFO 时作为 handler 第三个参数)
+ *   [24..42] mos_ucontext_t (19 个字)
  *
  * 为什么 LR 也要存: LR 是 banked 寄存器, 进入 handler 时内核把它改成
  * tramp, 原值不存下来就恢复不了。
  */
-#define SIG_FRAME_WORDS 24
+#define SIG_FRAME_UC      23
+#define SIG_UC_BLOCK      24
+#define SIG_UC_WORDS      ((u32)(sizeof(mos_ucontext_t) / 4u))
+#define SIG_FRAME_WORDS   (SIG_UC_BLOCK + SIG_UC_WORDS)
 #define SIG_FRAME_MAGIC 0x5349474Eu     /* "SIGN" */
+
+/* 结构体必须正好 19 个字, 和 43 字的帧布局对上 */
+typedef char mos_uc_size_check[(sizeof(mos_ucontext_t) == 19u * 4u) ? 1 : -1];
 
 /*
  * v0.7 阶段5: 信号帧第 17 个字存"进入 handler 前的屏蔽字"。
@@ -534,11 +541,38 @@ static int sys_sigreturn(u32 *frame)
     cur->sig_blocked = kframe[SIG_FRAME_BLOCKED];
 
     /*
+     * v0.7 阶段13: ucontext 覆盖。
+     *
+     * handler 可以在 uc_mcontext 里改寄存器 / PC / SP。只要
+     * uc_flags 有效、SP 落在用户栈区间、PC 落在用户代码区, 就按
+     * 修改后的现场恢复 —— 这是"跳过 fault 指令"这类用法的实现基础。
+     * 任何一项不合法就退回信号帧里的原值, 不让用户把内核带到用户
+     * 地址空间之外。
+     */
+    {
+        const mos_ucontext_t *uc =
+            (const mos_ucontext_t *)&kframe[SIG_UC_BLOCK];
+        u32 uc_sp = uc->uc_mcontext.sp;
+        u32 uc_pc = uc->uc_mcontext.pc;
+
+        if ((uc->uc_flags & UC_FLAGS_MCONTEXT) &&
+            uc_sp >= USER_STACK_VADDR && uc_sp <= USER_STACK_TOP &&
+            user_code_addr_ok(uc_pc)) {
+            for (i = 0; i < 13; i++) {
+                frame[i] = uc->uc_mcontext.r[i];
+            }
+            frame[FRAME_LR] = uc_pc;
+            cur->user_sp    = uc_sp;
+            kframe[16]      = uc->uc_mcontext.lr;
+        }
+    }
+
+    /*
      * 恢复 banked SP/LR。写 LR 之后到异常返回之间不能调度,
      * 否则别的任务跑一轮会把用户态 LR 覆盖掉。
      */
     irq_save();
-    write_user_sp(kframe[14]);
+    write_user_sp(cur->user_sp);
     write_user_lr(kframe[16]);
 
     return SIGRETURN_RESTORED;
@@ -694,8 +728,25 @@ u32 user_signal_check(u32 *frame, u32 pc)
     kframe[SIG_FRAME_SI + 2] = sender;
     kframe[SIG_FRAME_SI + 3] = value;
     kframe[SIG_FRAME_SI + 4] = si_addr;     /* 阶段12: 故障地址 */
-    for (i = SIG_FRAME_SI + SIG_FRAME_SI_WORDS; i < SIG_FRAME_WORDS; i++) {
-        kframe[i] = 0;
+
+    /*
+     * v0.7 阶段13: ucontext 跟在 siginfo 后面。这里先按"被打断的
+     * 现场"填一份: 寄存器、PC、SP 都来自信号帧; LR 要等下面在临界区
+     * 里读 banked 寄存器后再补。uc_sigmask 是打断前的屏蔽字快照。
+     */
+    kframe[SIG_FRAME_UC] = new_sp + SIG_UC_BLOCK * 4u;
+    {
+        mos_ucontext_t *uc = (mos_ucontext_t *)&kframe[SIG_UC_BLOCK];
+
+        uc->uc_flags   = UC_FLAGS_MCONTEXT;
+        uc->uc_link    = 0;
+        uc->uc_sigmask = cur->sig_blocked;
+        for (i = 0; i < 13; i++) {
+            uc->uc_mcontext.r[i] = frame[i];
+        }
+        uc->uc_mcontext.pc = pc;
+        uc->uc_mcontext.sp = old_sp;
+        uc->uc_mcontext.lr = 0;         /* 临界区里补 */
     }
 
     /*
@@ -711,7 +762,7 @@ u32 user_signal_check(u32 *frame, u32 pc)
     } else {
         frame[FRAME_R1] = value;
     }
-    frame[FRAME_R2] = 0;
+    frame[FRAME_R2] = new_sp + SIG_UC_BLOCK * 4u;   /* v0.7 阶段13: ucontext */
 
     /*
      * 从这里到异常返回之间关中断:
@@ -721,6 +772,7 @@ u32 user_signal_check(u32 *frame, u32 pc)
      */
     irq_save();
     kframe[16] = read_user_lr();
+    ((mos_ucontext_t *)&kframe[SIG_UC_BLOCK])->uc_mcontext.lr = kframe[16];
 
     if (copy_to_user((void *)(uintptr_t)new_sp, kframe,
                      (u32)sizeof(kframe)) < 0) {

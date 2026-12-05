@@ -74,6 +74,8 @@ static const char msg_sv5[] USER_RODATA = "[user] u_segv  : default action termi
 static const char msg_sv6[] USER_RODATA = "[user] u_segv  : handler got WRONG si_addr/si_code\n";
 static const char msg_sv7[] USER_RODATA = "[user] u_segv  : sigaction FAILED\n";
 static const char msg_sv8[] USER_RODATA = "[user] u_segv  : wait returned unexpected status\n";
+static const char msg_sv9[] USER_RODATA = "[user] u_segv  : ucontext skip: handler moved PC past the faulting load\n";
+static const char msg_sv10[] USER_RODATA = "[user] u_segv  : ucontext change did NOT take effect\n";
 
 static const char msg_bad1[]   USER_RODATA = "[user] u_badptr: passing kernel pointer 0x00100000 to sys_write\n";
 static const char msg_bad2[]   USER_RODATA = "[user] u_badptr: rejected with negative errno — pointer check OK\n";
@@ -225,6 +227,8 @@ static void USER_TEXT u_fault(void)
  * 前三种由 handler 比对 si_addr/si_code, 对得上就 exit(42)。
  */
 static void USER_TEXT sig_handler_segv(int sig, mos_siginfo_t *info);
+static void USER_TEXT sig_handler_fix(int sig, mos_siginfo_t *info,
+                                      mos_ucontext_t *uc);
 static void USER_TEXT sig_tramp(void);
 
 static void USER_TEXT u_segv(void)
@@ -293,6 +297,29 @@ static void USER_TEXT u_segv(void)
     code = 0;
     usys_wait(child, &code);
     if (code == -11) SAY(msg_sv5); else SAY(msg_sv8);
+
+    /*
+     * ---------- 5. ucontext: 改 PC 跳过故障指令 ----------
+     *
+     * 和前面四组不同, 这里不终止子进程: handler 从第三个参数拿到
+     * ucontext, 把 PC 往前挪一条指令, 再把故障 load 的目标寄存器
+     * 写成哨兵值。SIGRETURN 恢复现场后, 子进程从下一条指令继续,
+     * 就像那次访存"成功"了一样。
+     */
+    child = usys_fork();
+    if (child == 0) {
+        volatile u32 *bad = (volatile u32 *)(uintptr_t)0x00100000u;
+        u32 v;
+
+        usys_sigaction_ex(SIGSEGV, (void (*)(int))sig_handler_fix,
+                          sig_tramp, SA_SIGINFO, 0);
+        v = bad[0];             /* ← Data Abort, handler 改 ucontext */
+        usys_exit((v == 0x5EC0DEADu) ? 43 : 1);
+    }
+    if (child < 0) { SAY(msg_sv8); usys_exit(0); }
+    code = 0;
+    usys_wait(child, &code);
+    if (code == 43) SAY(msg_sv9); else SAY(msg_sv10);
 
     usys_exit(0);
 }
@@ -1105,6 +1132,35 @@ static void USER_TEXT sig_handler_segv(int sig, mos_siginfo_t *info)
         }
     }
     usys_exit(ok ? 42 : 41);
+}
+
+/*
+ * v0.7 阶段13: SA_SIGINFO 的第三个参数 —— ucontext。
+ *
+ * 这是一个"探测式访问"的写法: 读一个非法地址, 如果 fault 就把这条
+ * load 的目标寄存器填成哨兵值, 再跳过它继续执行, 进程不会被终止。
+ *
+ * 故障指令是 32 位 ARM ldr/str 类, 目标/源寄存器在 bits[15:12]。
+ * 只处理 r0-r12; 其它情况不修改 PC, 让内核重新投递 (最终按默认
+ * 动作终止), 避免这里猜错指令长度把 PC 带到奇怪的地方。
+ */
+static void USER_TEXT sig_handler_fix(int sig, mos_siginfo_t *info,
+                                      mos_ucontext_t *uc)
+{
+    u32 insn;
+    u32 rd;
+
+    if (sig != SIGSEGV || info == 0 || uc == 0 ||
+        info->si_addr != 0x00100000u) {
+        usys_exit(1);
+    }
+
+    insn = *(const volatile u32 *)(uintptr_t)uc->uc_mcontext.pc;
+    rd   = (insn >> 12) & 0xFu;
+    if (rd < 13) {
+        uc->uc_mcontext.r[rd] = 0x5EC0DEADu;
+    }
+    uc->uc_mcontext.pc += 4;
 }
 
 /* 阶段8: SA_RESETHAND 测试用。handler 跑一次就给父进程的信号量加一 */

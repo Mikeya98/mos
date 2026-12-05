@@ -189,7 +189,14 @@ USYS_INLINE s32 usys_vm_stats(void *out)
 USYS_INLINE s32 usys_fork(void)
 {
     register u32 r0 __asm__("r0") = 0;
-    __asm__ volatile ("SVC #9" : "+r"(r0) : : "memory", "lr");
+    /**
+ * 注意 clobber 列表: fork 的子进程从 fork_return_trampoline 返回,
+ * 跳板按 AAPCS 把 r1-r3 和 r12 (ip) 清零。如果这里不声明, 编译器
+ * 可能把某个值留在 ip 里跨 fork 使用 (v0.7 阶段13 的 sig_tramp
+ * 就是这么丢的: 子进程拿到的 tramp 是 0)。
+ */
+    __asm__ volatile ("SVC #9" : "+r"(r0) : :
+                      "memory", "lr", "r1", "r2", "r3", "r12");
     return (s32)r0;
 }
 
@@ -203,7 +210,8 @@ USYS_INLINE s32 usys_fork(void)
 USYS_INLINE s32 usys_exec(u32 entry)
 {
     register u32 r0 __asm__("r0") = entry;
-    __asm__ volatile ("SVC #10" : "+r"(r0) : : "memory", "lr");
+    __asm__ volatile ("SVC #10" : "+r"(r0) : :
+                      "memory", "lr", "r1", "r2", "r3", "r12");
     return (s32)r0;
 }
 
@@ -231,7 +239,8 @@ USYS_INLINE s32 usys_wait(s32 pid, s32 *code)
 USYS_INLINE s32 usys_exec_elf(const char *path)
 {
     register u32 r0 __asm__("r0") = (u32)(uintptr_t)path;
-    __asm__ volatile ("SVC #12" : "+r"(r0) : : "memory", "lr");
+    __asm__ volatile ("SVC #12" : "+r"(r0) : :
+                      "memory", "lr", "r1", "r2", "r3", "r12");
     return (s32)r0;
 }
 
@@ -318,7 +327,9 @@ USYS_INLINE s32 usys_sigqueue(s32 pid, u32 sig, u32 value)
  *
  * @param flags  SA_NODEFER (1) handler 里不自动屏蔽当前信号
  *               SA_SIGINFO (2) handler 原型改成 handler(sig, siginfo, ucontext),
- *                              第二个参数指向信号帧里的 mos_siginfo_t
+ *                              第二个参数指向信号帧里的 mos_siginfo_t,
+ *                              第三个参数指向 mos_ucontext_t (v0.7 阶段13),
+ *                              改里面的寄存器/PC/SP 会在 SIGRETURN 时生效
  *               SA_RESETHAND (4) handler 进入后处置方式复位成默认动作
  * @param mask   handler 执行期间额外屏蔽的信号位图
  *
