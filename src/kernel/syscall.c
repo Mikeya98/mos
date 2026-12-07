@@ -1206,6 +1206,21 @@ void svc_dispatch(u32 svc_num, u32 *frame)
         ret = (int)timer_get_ticks();   /* TICK_MS = 1, tick 数就是毫秒 */
         break;
 
+    /* v0.7 阶段14: 进程组 */
+    case SYS_SETPGID:
+        ret = task_setpgid(get_current(), (s32)frame[FRAME_R0],
+                           (s32)frame[FRAME_R1]);
+        break;
+
+    case SYS_GETPGID:
+        ret = task_getpgid(get_current(), (s32)frame[FRAME_R0]);
+        break;
+
+    case SYS_KILLPG:
+        ret = task_killpg(get_current(), (s32)frame[FRAME_R0],
+                          frame[FRAME_R1]);
+        break;
+
     default: {
         task_t *cur = get_current();
         printf("[SYS] unknown syscall %u from task %s\n",

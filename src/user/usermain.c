@@ -29,6 +29,7 @@
  *   u_overflow — 写栈保护页 → 内核判定栈溢出, 杀掉任务
  *   u_swap     — 页框池耗尽 → 把页换出到 swap 区, 再读回来校验
  *   u_segv     — 异常信号: SIGSEGV 的 si_addr/si_code 与默认终止
+ *   u_pgrp     — 进程组: setpgid/getpgid/killpg 定向发信号与整组终止
  *   u_signal   — 信号: handler 投递 / sigreturn / 默认终止 /
  *                屏蔽字 / 信号唤醒阻塞在 sem_wait 上的任务 (-EINTR)
  */
@@ -320,6 +321,151 @@ static void USER_TEXT u_segv(void)
     code = 0;
     usys_wait(child, &code);
     if (code == 43) SAY(msg_sv9); else SAY(msg_sv10);
+
+    usys_exit(0);
+}
+
+/* =========================== 进程组演示 (v0.7 阶段14) =========================== */
+
+static const char msg_pg1[] USER_RODATA =
+    "[user] u_pgrp  : two children, each in its own process group\n";
+static const char msg_pg2[] USER_RODATA =
+    "[user] u_pgrp  : getpgid agrees with the group ids\n";
+static const char msg_pg3[] USER_RODATA =
+    "[user] u_pgrp  : killpg hit only the target group (child A exited 42)\n";
+static const char msg_pg4[] USER_RODATA =
+    "[user] u_pgrp  : child B in its own group was not signalled (exited 0)\n";
+static const char msg_pg5[] USER_RODATA =
+    "[user] u_pgrp  : unknown pgid -> ESRCH for getpgid and killpg\n";
+static const char msg_pg6[] USER_RODATA =
+    "[user] u_pgrp  : killpg SIGKILL terminated the whole group (-9)\n";
+static const char msg_pg7[] USER_RODATA =
+    "[user] u_pgrp  : fork FAILED\n";
+static const char msg_pg8[] USER_RODATA =
+    "[user] u_pgrp  : process-group check FAILED\n";
+
+#define PGRP_SEM 1
+
+/* 收到 SIGUSR1 就在自己的数据页上记一笔 */
+static void USER_TEXT pgrp_handler(int sig)
+{
+    volatile u32 *p = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+
+    (void)sig;
+    p[0] += 1;
+}
+
+/**
+ * 进程组: 两个子进程各自 setpgid(0, 0) 成为独立组, 父进程只对
+ * 第一个组 killpg(SIGUSR1), 验证第二个组收不到。再用 SIGKILL
+ * 整组杀掉, 父进程 wait 到 -9。
+ *
+ * 同步用信号量 1: 子进程装好 handler 才 post, 父进程等两份再发,
+ * 避免信号在 handler 安装之前到达 (默认动作会直接杀掉子进程)。
+ */
+static void USER_TEXT u_pgrp(void)
+{
+    s32 c1, c2, c3;
+    s32 code, r, got;
+    u32 i;
+
+    SAY(msg_pg1);
+
+    c1 = usys_fork();
+    if (c1 == 0) {
+        volatile u32 *q = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+
+        q[0] = 0;
+        if (usys_sigaction(SIGUSR1, pgrp_handler, sig_tramp) < 0) {
+            usys_exit(1);
+        }
+        usys_setpgid(0, 0);
+        usys_sem_post(PGRP_SEM);
+        for (i = 0; i < 6000 && q[0] == 0; i++) {
+            usys_yield();
+        }
+        usys_exit(q[0] ? 42 : 0);
+    }
+    if (c1 < 0) { SAY(msg_pg7); usys_exit(0); }
+
+    c2 = usys_fork();
+    if (c2 == 0) {
+        volatile u32 *q = (volatile u32 *)(uintptr_t)USER_DATA_VADDR;
+
+        q[0] = 0;
+        if (usys_sigaction(SIGUSR1, pgrp_handler, sig_tramp) < 0) {
+            usys_exit(1);
+        }
+        usys_setpgid(0, 0);
+        usys_sem_post(PGRP_SEM);
+        for (i = 0; i < 6000 && q[0] == 0; i++) {
+            usys_yield();
+        }
+        usys_exit(q[0] ? 42 : 0);
+    }
+    if (c2 < 0) { SAY(msg_pg7); usys_exit(0); }
+
+    /* 等两个孩子都装好 handler */
+    usys_sem_wait(PGRP_SEM);
+    usys_sem_wait(PGRP_SEM);
+
+    /* 父进程再明确设一次 (幂等), 确认自己不在任何一组里 */
+    usys_setpgid(c1, c1);
+    usys_setpgid(c2, c2);
+    if (usys_getpgid(c1) == c1 && usys_getpgid(c2) == c2 &&
+        usys_getpgid(0) != c1 && usys_getpgid(0) != c2) {
+        SAY(msg_pg2);
+    } else {
+        SAY(msg_pg8);
+    }
+
+    /* 只发第一个组: A 收到并退出 42, B 超时退出 0 */
+    r = usys_killpg(c1, SIGUSR1);
+    code = 0;
+    got = usys_wait(c1, &code);
+    if (r == 0 && got == c1 && code == 42) {
+        SAY(msg_pg3);
+    } else {
+        SAY(msg_pg8);
+    }
+
+    code = 0;
+    got = usys_wait(c2, &code);
+    if (got == c2 && code == 0) {
+        SAY(msg_pg4);
+    } else {
+        SAY(msg_pg8);
+    }
+
+    /* 不存在的组 */
+    if (usys_getpgid(100000) == -ESRCH &&
+        usys_killpg(9999, SIGUSR1) == -ESRCH) {
+        SAY(msg_pg5);
+    } else {
+        SAY(msg_pg8);
+    }
+
+    /* 默认动作: 整组 SIGKILL */
+    c3 = usys_fork();
+    if (c3 == 0) {
+        usys_setpgid(0, 0);
+        usys_sem_post(PGRP_SEM);
+        while (1) {
+            usys_yield();
+        }
+        usys_exit(0);
+    }
+    if (c3 < 0) { SAY(msg_pg7); usys_exit(0); }
+
+    usys_sem_wait(PGRP_SEM);
+    r = usys_killpg(c3, SIGKILL);
+    code = 0;
+    got = usys_wait(c3, &code);
+    if (r == 0 && got == c3 && code == -9) {
+        SAY(msg_pg6);
+    } else {
+        SAY(msg_pg8);
+    }
 
     usys_exit(0);
 }
@@ -2349,8 +2495,13 @@ void user_demo_init(void)
      * 每次 fork 一个、wait 回收一个, 不需要额外的地址空间。
      */
     if (!create_user("u_segv",    u_segv,    6)) return;
+    /*
+     * u_pgrp 同时 fork 两个子进程, 放在优先级 7: 等前面所有会 fork
+     * 的 demo 退出之后, 地址空间槽位足够同时容纳三个进程。
+     */
+    if (!create_user("u_pgrp",    u_pgrp,    7)) return;
 
-    printf("\n[DEMO] 18 user tasks created, each with its own L1 page table\n");
+    printf("\n[DEMO] 19 user tasks created, each with its own L1 page table\n");
 
     /*
      * 回收演示的驱动任务: 内核态, 优先级 30 (只比 IDLE 高)。

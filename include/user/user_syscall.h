@@ -82,6 +82,15 @@
 #if SYS_SIGACTION_EX != 19
 #error "SVC immediate for SYS_SIGACTION_EX is stale"
 #endif
+#if SYS_SETPGID != 26
+#error "SVC immediate for SYS_SETPGID is stale"
+#endif
+#if SYS_GETPGID != 27
+#error "SVC immediate for SYS_GETPGID is stale"
+#endif
+#if SYS_KILLPG != 28
+#error "SVC immediate for SYS_KILLPG is stale"
+#endif
 
 #define USYS_INLINE  static inline __attribute__((always_inline))
 
@@ -412,6 +421,43 @@ USYS_INLINE u32 usys_uptime(void)
     register u32 r0 __asm__("r0") = 0;
     __asm__ volatile ("SVC #25" : "+r"(r0) : : "memory", "lr");
     return r0;
+}
+
+/**
+ * 把任务加入进程组 (v0.7 阶段14)。
+ *
+ * pid=0 表示当前任务, pgid=0 表示以 pid 自己为组号新建一组。
+ * 只允许改自己或自己的直接子进程; 目标组必须已经存在。
+ * 新任务默认自成一组成员 (pgid = 自己的 pid), fork 继承父组。
+ */
+USYS_INLINE s32 usys_setpgid(s32 pid, s32 pgid)
+{
+    register u32 r0 __asm__("r0") = (u32)pid;
+    register u32 r1 __asm__("r1") = (u32)pgid;
+    __asm__ volatile ("SVC #26" : "+r"(r0) : "r"(r1) : "memory", "lr");
+    return (s32)r0;
+}
+
+/** 取进程组号 (pid=0 表示自己); 任务不存在返回 -ESRCH。 */
+USYS_INLINE s32 usys_getpgid(s32 pid)
+{
+    register u32 r0 __asm__("r0") = (u32)pid;
+    __asm__ volatile ("SVC #27" : "+r"(r0) : : "memory", "lr");
+    return (s32)r0;
+}
+
+/**
+ * 给整个进程组发信号 (v0.7 阶段14)。
+ *
+ * 组内所有活着的用户任务各收一份; 组不存在返回 -ESRCH。
+ * sig=0 只检查组是否存在。组里的发起者自己也会收到。
+ */
+USYS_INLINE s32 usys_killpg(s32 pgid, u32 sig)
+{
+    register u32 r0 __asm__("r0") = (u32)pgid;
+    register u32 r1 __asm__("r1") = sig;
+    __asm__ volatile ("SVC #28" : "+r"(r0) : "r"(r1) : "memory", "lr");
+    return (s32)r0;
 }
 
 #endif /* _MOS_USER_SYSCALL_H */

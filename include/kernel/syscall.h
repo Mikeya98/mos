@@ -47,7 +47,10 @@
 #define SYS_ALARM       23      /* alarm(seconds) 定时发 SIGALRM (v0.7 阶段11) */
 #define SYS_SETITIMER   24      /* setitimer(initial_ms, interval_ms) (v0.7 阶段11) */
 #define SYS_UPTIME      25      /* 返回系统启动以来的毫秒数 (v0.7 阶段11) */
-#define SYS_MAX         26
+#define SYS_SETPGID     26      /* setpgid(pid, pgid) 加入/新建进程组 (阶段14) */
+#define SYS_GETPGID     27      /* getpgid(pid) 取进程组号 */
+#define SYS_KILLPG      28      /* killpg(pgid, sig) 给整个进程组发信号 */
+#define SYS_MAX         29
 
 /* =========================== 信号 =========================== */
 #define MOS_NSIG        32

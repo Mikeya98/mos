@@ -904,6 +904,7 @@ task_t *task_create(void (*entry)(void), const char *name,
 
     /* 4. 填充 TCB */
     t->pid         = next_pid++;
+    t->pgid        = t->pid;    /* v0.7 阶段14: 新任务自成一个进程组 */
     t->priority    = priority;
     t->state       = TASK_READY;
     t->sleep_ticks = 0;
@@ -1172,6 +1173,7 @@ task_t *task_fork(task_t *parent, u32 user_pc, const u32 *parent_frame)
     child->pf_count = 0;
     child->cow_count    = 0;
     child->forked_from  = parent->pid;
+    child->pgid         = parent->pgid;     /* v0.7 阶段14: 继承进程组 */
     child->vm_clock = 0;
     child->swap_out = 0;
     child->swap_in  = 0;
@@ -1789,6 +1791,123 @@ s32 task_signal_send_info(s32 pid, u32 sig, u32 value, u32 sender, u32 code)
         schedule();
     }
 
+    return 0;
+}
+
+/* =========================== 进程组 (v0.7 阶段14) =========================== */
+
+/*
+ * 简化模型:
+ *   - 新任务自成一组成员关系只有 pgid 一个整数, 没有组长链和会话。
+ *   - setpgid 只允许改自己或自己的直接子进程; 目标组必须已经存在
+ *     (组里至少有一个活着的用户任务), 或者目标就是进程自己。
+ *   - killpg 把信号逐个发给组内所有活着的用户任务, 返回 0 表示
+ *     至少发出了一份, 组不存在返回 -ESRCH。
+ */
+static int pgid_exists(u32 pgid)
+{
+    u32 i;
+
+    for (i = 0; i < tcb_count; i++) {
+        task_t *t = tcb_list[i];
+
+        if (t && t != &idle_tcb && t->is_user && t->pgid == pgid &&
+            t->state != TASK_DEAD && t->state != TASK_ZOMBIE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+s32 task_setpgid(task_t *caller, s32 pid, s32 pgid)
+{
+    task_t *t;
+    u32 newg;
+
+    if (!caller) {
+        return -EPERM;
+    }
+    if (pid < 0 || pgid < 0) {
+        return -EINVAL;
+    }
+
+    t = (pid == 0) ? caller : find_task_by_pid((u32)pid);
+    if (!t || t == &idle_tcb || t->state == TASK_DEAD ||
+        t->state == TASK_ZOMBIE) {
+        return -ESRCH;
+    }
+    /* 只能改自己, 或者自己的直接子进程 */
+    if (t != caller && t->forked_from != caller->pid) {
+        return -EPERM;
+    }
+
+    newg = (pgid == 0) ? t->pid : (u32)pgid;
+    /* 加入一个已经有成员的组; 自成一组的条件天然满足 */
+    if (newg != t->pid && !pgid_exists(newg)) {
+        return -EPERM;
+    }
+
+    ENTER_CRITICAL();
+    t->pgid = newg;
+    EXIT_CRITICAL();
+    return 0;
+}
+
+s32 task_getpgid(task_t *caller, s32 pid)
+{
+    task_t *t;
+
+    if (!caller) {
+        return -EPERM;
+    }
+    if (pid < 0) {
+        return -EINVAL;
+    }
+    t = (pid == 0) ? caller : find_task_by_pid((u32)pid);
+    if (!t || t == &idle_tcb || t->state == TASK_DEAD ||
+        t->state == TASK_ZOMBIE) {
+        return -ESRCH;
+    }
+    return (s32)t->pgid;
+}
+
+s32 task_killpg(task_t *caller, s32 pgid, u32 sig)
+{
+    u32 pids[32];
+    u32 n = 0;
+    u32 i;
+
+    if (pgid <= 0) {
+        return -EINVAL;
+    }
+    if (sig >= MOS_NSIG) {
+        return -EINVAL;
+    }
+
+    /* 先快照组内 pid。发送过程中任务可能被抢占、退出, 快照让
+     * 遍历不受 tcb_list 变化影响。 */
+    ENTER_CRITICAL();
+    for (i = 0; i < tcb_count && n < 32; i++) {
+        task_t *t = tcb_list[i];
+
+        if (t && t != &idle_tcb && t->is_user && t->pgid == (u32)pgid &&
+            t->state != TASK_DEAD && t->state != TASK_ZOMBIE) {
+            pids[n++] = t->pid;
+        }
+    }
+    EXIT_CRITICAL();
+
+    if (n == 0) {
+        return -ESRCH;
+    }
+    if (sig == 0) {
+        return 0;               /* 只检查组是否存在 */
+    }
+
+    for (i = 0; i < n; i++) {
+        task_signal_send_info((s32)pids[i], sig, 0,
+                              caller ? caller->pid : 0, SI_USER);
+    }
     return 0;
 }
 

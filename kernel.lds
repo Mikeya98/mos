@@ -123,13 +123,13 @@ SECTIONS
      * 链接器会按输入段的对齐 (4 字节) 放, 结果页表没对齐, TTBR0 一换就飞。 */
     .l1_pool (NOLOAD) : ALIGN(16384) {
         _l1_pool_start = .;
-        . += 0x48000;           /* 18 × 16KB L1 页表 */
+        . += 0x50000;           /* 20 × 16KB L1 页表 */
         _l1_pool_end = .;
     } > DDR
 
     .l2_pool (NOLOAD) : ALIGN(1024) {
         _l2_pool_start = .;
-        . += 0x4800;            /* 18 × 1KB L2 页表 */
+        . += 0x5000;            /* 20 × 1KB L2 页表 */
         _l2_pool_end = .;
     } > DDR
 
@@ -140,7 +140,7 @@ SECTIONS
      */
     .l2_code_pool (NOLOAD) : ALIGN(1024) {
         _l2_code_pool_start = .;
-        . += 0x4800;            /* 18 × 1KB */
+        . += 0x5000;            /* 20 × 1KB */
         _l2_code_pool_end = .;
     } > DDR
 
