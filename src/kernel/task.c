@@ -1026,11 +1026,22 @@ task_t *task_create_user(void (*entry)(void), const char *name,
 
 /* =========================== fork / COW (v0.6 阶段8) =========================== */
 
+/*
+ * v0.7 阶段15: SP_usr 当前属于哪个任务。
+ *
+ * schedule() 里 current_task 先改成 next, 之后才把 next 的 SP 写进
+ * SP_usr。这中间开着一小段中断窗口: 如果 tick 正好进来, 它会把
+ * 上一个任务残留的 SP 存进 next 的 TCB, 下一次切回 next 时用户栈
+ * 就整体偏移了。这里记一下 SP_usr 的归属, 只允许"自己存自己的",
+ * 窗口期内的保存直接跳过 —— 上一个任务的 SP 在它进内核时已经存过。
+ */
+static task_t *user_sp_owner;
+
 void task_save_user_sp(void)
 {
     task_t *t = current_task;
 
-    if (t && t->is_user) {
+    if (t && t->is_user && user_sp_owner == t) {
         t->user_sp = read_user_sp();
     }
 }
@@ -1053,6 +1064,7 @@ static void task_restore_user_sp(task_t *t)
     cpsr = irq_save();
     write_user_sp(t->user_sp);
     write_user_lr(t->user_lr);
+    user_sp_owner = t;                  /* SP_usr 现在归 t */
     irq_restore(cpsr);
 }
 
