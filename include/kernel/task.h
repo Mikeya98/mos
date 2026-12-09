@@ -118,11 +118,14 @@ typedef struct task_struct {
     u32             cow_count;
     u32             forked_from;
 
-    /* --- 进程组 (v0.7 阶段14) ---
+    /* --- 进程组 / 会话 (v0.7 阶段14/16) ---
      * pgid 相同的一组任务可以一起收信号 (killpg)。新建任务自成一
      * 组 (pgid = 自己的 pid), fork 继承父进程的组, exec 保留。
-     * 组是扁平集合, 没有组长/会话的概念, 这里先只做 kill 定向。 */
+     * sid 是会话号: setsid() 让一个非组长任务新建会话并自任组长,
+     * sid = pgid = pid; fork 继承, exec 保留。MOS 没有终端, 会话
+     * 目前承担两件事 —— 一组进程的逻辑归属, 以及将来的 SIGHUP。 */
     u32             pgid;
+    u32             sid;
 
     /* --- 地址空间编号 (v0.6 阶段5) ---
      * asid 写进 TTBR0 低 8 位, 私有页按它打标签。内核任务用 0。
@@ -467,6 +470,10 @@ s32 task_signal_send_info(s32 pid, u32 sig, u32 value, u32 sender, u32 code);
 s32 task_setpgid(task_t *caller, s32 pid, s32 pgid);
 s32 task_getpgid(task_t *caller, s32 pid);
 s32 task_killpg(task_t *caller, s32 pgid, u32 sig);
+
+/* v0.7 阶段16: 会话 */
+s32 task_setsid(task_t *caller);
+s32 task_getsid(task_t *caller, s32 pid);
 
 /* === 睡眠中断处理 (由 timer_isr 触发) === */
 

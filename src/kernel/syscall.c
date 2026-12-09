@@ -700,6 +700,18 @@ u32 user_signal_check(u32 *frame, u32 pc)
         if (sig == SIGCHLD) {
             return pc;
         }
+        /*
+         * v0.7 阶段16: 作业控制信号的默认动作是"停止", 不是终止。
+         * 和不可捕获的 SIGSTOP 不同, 它们可以被 sigaction 接住
+         * (比如 shell 捕获 SIGTSTP 做挂起前的清理), 只有默认动作
+         * 才走这里。缺省停止复用 SIGSTOP 的实现。
+         */
+        if (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
+            printf("[SIG] %s: signal %u has no handler, default = stop\n",
+                   cur->name, sig);
+            (void)task_signal_send(0, SIGSTOP);
+            return pc;
+        }
         printf("[SIG] %s: signal %u has no handler, default = terminate\n",
                cur->name, sig);
         task_exit(-(s32)sig);
@@ -1221,6 +1233,15 @@ void svc_dispatch(u32 svc_num, u32 *frame)
                           frame[FRAME_R1]);
         break;
 
+    /* v0.7 阶段16: 会话 */
+    case SYS_SETSID:
+        ret = task_setsid(get_current());
+        break;
+
+    case SYS_GETSID:
+        ret = task_getsid(get_current(), (s32)frame[FRAME_R0]);
+        break;
+
     default: {
         task_t *cur = get_current();
         printf("[SYS] unknown syscall %u from task %s\n",
@@ -1281,4 +1302,6 @@ void syscall_init(void)
     user_sem_used[3] = 1;       /* v0.6 阶段8: u_fork 父子同步 */
     user_sem_used[4] = 1;       /* v0.7 阶段8: u_signal 验证 SA_RESETHAND */
     user_sem_used[5] = 1;       /* v0.7 阶段10: u_stop 子进程心跳 */
+    user_sem_used[6] = 1;       /* v0.7 阶段16: u_session A 组心跳 */
+    user_sem_used[7] = 1;       /* v0.7 阶段16: u_session C 组心跳 */
 }

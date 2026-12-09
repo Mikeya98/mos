@@ -460,4 +460,26 @@ USYS_INLINE s32 usys_killpg(s32 pgid, u32 sig)
     return (s32)r0;
 }
 
+/**
+ * 新建会话 (v0.7 阶段16)。
+ *
+ * 调用者成为新会话首进程, 同时自成一个新进程组, sid = pgid = pid。
+ * 已经是进程组组长 (pgid == pid) 时返回 -EPERM —— 这条规则防止
+ * 一个组的组长把整组"搬走"留下没有组长的成员。
+ */
+USYS_INLINE s32 usys_setsid(void)
+{
+    register u32 r0 __asm__("r0") = 0;
+    __asm__ volatile ("SVC #29" : "+r"(r0) : : "memory", "lr");
+    return (s32)r0;
+}
+
+/** 取会话号 (pid=0 表示自己); 任务不存在返回 -ESRCH。 */
+USYS_INLINE s32 usys_getsid(s32 pid)
+{
+    register u32 r0 __asm__("r0") = (u32)pid;
+    __asm__ volatile ("SVC #30" : "+r"(r0) : : "memory", "lr");
+    return (s32)r0;
+}
+
 #endif /* _MOS_USER_SYSCALL_H */

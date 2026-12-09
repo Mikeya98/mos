@@ -50,7 +50,9 @@
 #define SYS_SETPGID     26      /* setpgid(pid, pgid) 加入/新建进程组 (阶段14) */
 #define SYS_GETPGID     27      /* getpgid(pid) 取进程组号 */
 #define SYS_KILLPG      28      /* killpg(pgid, sig) 给整个进程组发信号 */
-#define SYS_MAX         29
+#define SYS_SETSID      29      /* setsid() 新建会话并自任会话/组长 (阶段16) */
+#define SYS_GETSID      30      /* getsid(pid) 取会话号 (阶段16) */
+#define SYS_MAX         31
 
 /* =========================== 信号 =========================== */
 #define MOS_NSIG        32
@@ -61,8 +63,12 @@
 #define SIGALRM         14      /* alarm / setitimer 到期时由内核发送 (v0.7 阶段11) */
 #define SIGBUS          7       /* 对齐错误 / 总线错误 (v0.7 阶段12) */
 #define SIGCHLD         17      /* 子进程退出时由内核发给父进程 (v0.7 阶段9) */
-#define SIGCONT         18      /* 继续被停止的任务 (v0.7 阶段10) */
+#define SIGCONT         18      /* 继续被停止的任务, 整组恢复 (v0.7 阶段10/16) */
 #define SIGSTOP         19      /* 停止任务, 不可捕获/忽略/屏蔽 (v0.7 阶段10) */
+#define SIGTSTP         20      /* 终端挂起: 默认停止, 但可以捕获 (v0.7 阶段16) */
+#define SIGTTIN         21      /* 后台进程读终端: 默认停止 (v0.7 阶段16) */
+#define SIGTTOU         22      /* 后台进程写终端: 默认停止 (v0.7 阶段16) */
+#define SIGHUP          1       /* 会话/终端断开 (v0.7 阶段16) */
 
 /*
  * v0.7 阶段4: 实时信号 + SIG_IGN

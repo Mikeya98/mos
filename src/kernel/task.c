@@ -905,6 +905,7 @@ task_t *task_create(void (*entry)(void), const char *name,
     /* 4. 填充 TCB */
     t->pid         = next_pid++;
     t->pgid        = t->pid;    /* v0.7 阶段14: 新任务自成一个进程组 */
+    t->sid         = t->pid;    /* v0.7 阶段16: 同时是会话首进程 */
     t->priority    = priority;
     t->state       = TASK_READY;
     t->sleep_ticks = 0;
@@ -1186,6 +1187,7 @@ task_t *task_fork(task_t *parent, u32 user_pc, const u32 *parent_frame)
     child->cow_count    = 0;
     child->forked_from  = parent->pid;
     child->pgid         = parent->pgid;     /* v0.7 阶段14: 继承进程组 */
+    child->sid          = parent->sid;      /* v0.7 阶段16: 继承会话 */
     child->vm_clock = 0;
     child->swap_out = 0;
     child->swap_in  = 0;
@@ -1739,15 +1741,41 @@ s32 task_signal_send_info(s32 pid, u32 sig, u32 value, u32 sender, u32 code)
 
     if (sig == SIGCONT) {
         int wake = 0;
+        int need_switch = 0;
+        u32 pgid = t->pgid;
+        u32 i;
 
         ENTER_CRITICAL();
-        if (t->state == TASK_STOPPED) {
-            task_continue_one(t);
-            wake = 1;
+        /*
+         * v0.7 阶段16: SIGCONT 发给组里任意一个进程, 同组的其它
+         * 停止进程也一起恢复。作业控制 (fg/bg) 依赖这个语义 ——
+         * 一条管道里的几个进程是同一组的, 只醒一个是半死状态。
+         */
+        for (i = 0; i < tcb_count; i++) {
+            task_t *m = tcb_list[i];
+
+            if (!m || m == &idle_tcb || !m->is_user || m->pgid != pgid) {
+                continue;
+            }
+            if (m->state == TASK_STOPPED) {
+                task_continue_one(m);
+                wake = 1;
+                if (current_task && m->priority < current_task->priority) {
+                    need_switch = 1;
+                }
+            }
+            /*
+             * 恢复时丢掉还挂着的作业控制停止信号, 否则刚醒回来
+             * 又会因为 pending 里的 SIGTSTP 被立刻停住。
+             */
+            m->sig_pending &= ~((1u << SIGSTOP) |
+                                (1u << SIGTSTP) |
+                                (1u << SIGTTIN) |
+                                (1u << SIGTTOU));
         }
         EXIT_CRITICAL();
 
-        if (wake && current_task && t->priority < current_task->priority) {
+        if (wake && need_switch) {
             schedule();
         }
         return 0;
@@ -1921,6 +1949,61 @@ s32 task_killpg(task_t *caller, s32 pgid, u32 sig)
                               caller ? caller->pid : 0, SI_USER);
     }
     return 0;
+}
+
+/* =========================== 会话 (v0.7 阶段16) =========================== */
+
+/*
+ * setsid 的两条 POSIX 规则:
+ *   - 调用者必须不是进程组组长 (pgid != pid)。否则失败返回 EPERM:
+ *     组长新建会话等于把原组整个搬走, 组里其它成员没有组长了。
+ *   - 成功后调用者成为新会话首进程, 同时自成一个新进程组,
+ *     sid = pgid = pid。
+ *
+ * MOS 没有控制终端, 这里先只维护 sid/pgid; 将来的终端驱动再补
+ * "脱离控制终端" 和会话首进程退出时的 SIGHUP。
+ */
+s32 task_setsid(task_t *caller)
+{
+    u32 sid;
+
+    if (!caller || caller == &idle_tcb || !caller->is_user) {
+        return -EPERM;
+    }
+
+    ENTER_CRITICAL();
+    if (caller->pgid == caller->pid) {
+        EXIT_CRITICAL();
+        return -EPERM;
+    }
+    sid = caller->pid;
+    caller->sid  = sid;
+    caller->pgid = sid;
+    EXIT_CRITICAL();
+
+    return (s32)sid;
+}
+
+s32 task_getsid(task_t *caller, s32 pid)
+{
+    task_t *t;
+
+    if (!caller) {
+        return -EPERM;
+    }
+    if (pid < 0) {
+        return -EINVAL;
+    }
+    t = (pid == 0) ? caller : find_task_by_pid((u32)pid);
+    /*
+     * 僵尸任务在父进程 wait 之前仍然存在, sid 还有意义 —— 查询
+     * 一个刚退出、还没被回收的子进程的会话号是常见用法, 所以
+     * 这里只排除彻底释放的 TASK_DEAD。
+     */
+    if (!t || t == &idle_tcb || t->state == TASK_DEAD) {
+        return -ESRCH;
+    }
+    return (s32)t->sid;
 }
 
 /**

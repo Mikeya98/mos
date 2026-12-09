@@ -470,6 +470,234 @@ static void USER_TEXT u_pgrp(void)
     usys_exit(0);
 }
 
+/* =========================== 会话与作业控制演示 (v0.7 阶段16) =========================== */
+
+#define SESS_SEM_A 6
+#define SESS_SEM_C 7
+
+static const char msg_se1[] USER_RODATA =
+    "[user] u_session: group leader cannot setsid — EPERM OK\n";
+static const char msg_se2[] USER_RODATA =
+    "[user] u_session: child setsid() made a new session, fork inherits sid/pgid — OK\n";
+static const char msg_se3[] USER_RODATA =
+    "[user] u_session: SIGTSTP (default stop) froze both jobs — OK\n";
+static const char msg_se4[] USER_RODATA =
+    "[user] u_session: SIGTSTP is catchable, handler ran — OK\n";
+static const char msg_se5[] USER_RODATA =
+    "[user] u_session: SIGCONT to one member resumed the whole group — OK\n";
+static const char msg_se6[] USER_RODATA =
+    "[user] u_session: session/job-control test FAILED\n";
+static const char msg_se7[] USER_RODATA =
+    "[user] u_session: fork FAILED\n";
+
+/** SIGTSTP 可以捕获: handler 给信号量加一, 父进程据此判断它跑过 */
+static void USER_TEXT sess_tstp_handler(int sig)
+{
+    (void)sig;
+    usys_sem_post(SESS_SEM_A);
+}
+
+/**
+ * 会话与作业控制演示。
+ *
+ *   1. 会话: 自己创建的进程已经是组长, setsid 必须失败; fork 出来的
+ *      子进程不是组长, setsid 成功并成为新会话首进程, 它 fork 的
+ *      孙子进程继承 sid/pgid
+ *   2. 默认停止: 两个同组子进程收到 SIGTSTP, 心跳计数冻结
+ *   3. 整组恢复: 只给其中一个发 SIGCONT, 同组两个都恢复
+ *   4. 可捕获: 装了 handler 的进程收到 SIGTSTP 不停止, handler 执行
+ */
+static void USER_TEXT u_session(void)
+{
+    s32 sid, pgid, d, e, a, c, b;
+    s32 code, r;
+    s32 base6, base7, v1a, v1c, v2a, v2c;
+    u32 i;
+
+    /* ---------- 1. 会话 ---------- */
+    sid  = usys_getsid(0);
+    pgid = usys_getpgid(0);
+    if (sid == usys_getpid() && pgid == sid && usys_setsid() == -EPERM) {
+        SAY(msg_se1);
+    } else {
+        SAY(msg_se6);
+    }
+
+    d = usys_fork();
+    if (d == 0) {
+        s32 ns   = usys_setsid();     /* 子进程不是组长 → 成功 */
+        s32 psid = usys_getpid();
+
+        e = usys_fork();
+        if (e == 0) {
+            /* 孙子进程继承新会话: sid 和 pgid 都是 d 的 pid */
+            s32 gs = usys_getsid(0);
+            s32 gp = usys_getpgid(0);
+            usys_exit((gs == psid && gp == psid) ? 33 : 1);
+        }
+        code = 0;
+        usys_wait(e, &code);
+        usys_exit((ns == psid && usys_getsid(0) == psid && code == 33)
+                      ? 44 : 2);
+    }
+    if (d < 0) {
+        SAY(msg_se7);
+        usys_exit(0);
+    }
+
+    /* 等子进程真正调用 setsid (fork 之后它还没跑) */
+    for (i = 0; i < 20000 && usys_getsid(d) != d; i++) {
+        usys_yield();
+    }
+    r = usys_getsid(d);
+    code = 0;
+    usys_wait(d, &code);
+    if (r == d && code == 44 && usys_getsid(0) == sid) {
+        SAY(msg_se2);
+    } else {
+        SAY(msg_se6);
+        say_hex(msg_empty, (u32)r, msg_nl);
+        say_hex(msg_empty, (u32)d, msg_nl);
+        say_hex(msg_empty, (u32)code, msg_nl);
+        say_hex(msg_empty, (u32)usys_getsid(0), msg_nl);
+        say_hex(msg_empty, (u32)sid, msg_nl);
+    }
+
+    /* ---------- 2/3. SIGTSTP 默认停止 + SIGCONT 整组恢复 ---------- */
+    base6 = usys_sem_value(SESS_SEM_A);
+    base7 = usys_sem_value(SESS_SEM_C);
+
+    a = usys_fork();
+    if (a == 0) {
+        /* 父进程会把组号设好, 这里只打心跳 */
+        while (1) {
+            usys_sem_post(SESS_SEM_A);
+            usys_yield();
+        }
+        usys_exit(0);
+    }
+    if (a < 0) {
+        SAY(msg_se7);
+        usys_exit(0);
+    }
+
+    c = usys_fork();
+    if (c == 0) {
+        /* 等父进程把本进程放进 A 的组 */
+        while (usys_getpgid(0) != a) {
+            usys_yield();
+        }
+        while (1) {
+            usys_sem_post(SESS_SEM_C);
+            usys_yield();
+        }
+        usys_exit(0);
+    }
+    if (c < 0) {
+        SAY(msg_se7);
+        usys_exit(0);
+    }
+
+    /*
+     * 由父进程一次性把两个子进程的组号定下来。不能让 A 自己
+     * setpgid(0,0) 后再由父进程去加 C —— fork 之后 A 不一定已经
+     * 跑过那一行, pgid_exists(A) 可能还查不到, C 就加不进去。
+     */
+    usys_setpgid(a, a);
+    usys_setpgid(c, a);
+
+    /* 等两个心跳都跑起来 */
+    for (i = 0; i < 20000 &&
+                (usys_sem_value(SESS_SEM_A) < base6 + 20 ||
+                 usys_sem_value(SESS_SEM_C) < base7 + 20); i++) {
+        usys_yield();
+    }
+
+    usys_kill(a, SIGTSTP);
+    usys_kill(c, SIGTSTP);
+    for (i = 0; i < 50; i++) {        /* 让默认停止生效 */
+        usys_yield();
+    }
+    v1a = usys_sem_value(SESS_SEM_A);
+    v1c = usys_sem_value(SESS_SEM_C);
+
+    for (i = 0; i < 300; i++) {
+        usys_yield();
+    }
+    v2a = usys_sem_value(SESS_SEM_A);
+    v2c = usys_sem_value(SESS_SEM_C);
+
+    /* 只给 A 发 SIGCONT, C 也在同一组, 应该一起醒 */
+    usys_kill(a, SIGCONT);
+    for (i = 0; i < 20000 &&
+                (usys_sem_value(SESS_SEM_A) < v2a + 20 ||
+                 usys_sem_value(SESS_SEM_C) < v2c + 20); i++) {
+        usys_yield();
+    }
+
+    if (v1a == v2a && v1c == v2c) {
+        SAY(msg_se3);
+    } else {
+        SAY(msg_se6);
+    }
+    if (usys_sem_value(SESS_SEM_A) >= v2a + 20 &&
+        usys_sem_value(SESS_SEM_C) >= v2c + 20) {
+        SAY(msg_se5);
+    } else {
+        SAY(msg_se6);
+        say_hex(msg_empty, (u32)v2a, msg_nl);
+        say_hex(msg_empty, (u32)usys_sem_value(SESS_SEM_A), msg_nl);
+        say_hex(msg_empty, (u32)v2c, msg_nl);
+        say_hex(msg_empty, (u32)usys_sem_value(SESS_SEM_C), msg_nl);
+    }
+
+    usys_kill(a, SIGKILL);
+    usys_kill(c, SIGKILL);
+    usys_wait(a, &code);
+    usys_wait(c, &code);
+
+    /* ---------- 4. SIGTSTP 可捕获 ---------- */
+    base6 = usys_sem_value(SESS_SEM_A);
+    b = usys_fork();
+    if (b == 0) {
+        if (usys_sigaction(SIGTSTP, (void (*)(int))sess_tstp_handler,
+                           sig_tramp) < 0) {
+            usys_exit(1);
+        }
+        while (1) {
+            usys_yield();
+        }
+        usys_exit(0);
+    }
+    if (b < 0) {
+        SAY(msg_se7);
+        usys_exit(0);
+    }
+
+    usys_kill(b, SIGTSTP);
+    /*
+     * 等待 handler 真正执行。只数固定的 yield 次数不够: 投递发生在
+     * 子进程从 SVC 返回用户态之前, 父进程可能抢在 handler 函数体
+     * 之前就把次数耗完。这里轮询信号量, 只有 handler 里的 sem_post
+     * 能让它增加。
+     */
+    for (i = 0; i < 20000 && usys_sem_value(SESS_SEM_A) == base6; i++) {
+        usys_yield();
+    }
+    if (usys_sem_value(SESS_SEM_A) > base6) {
+        SAY(msg_se4);                 /* handler 跑了, 没有按默认动作停止 */
+    } else {
+        SAY(msg_se6);
+        say_hex(msg_empty, (u32)base6, msg_nl);
+        say_hex(msg_empty, (u32)usys_sem_value(SESS_SEM_A), msg_nl);
+    }
+
+    usys_kill(b, SIGKILL);
+    usys_wait(b, &code);
+
+    usys_exit(0);
+}
+
 /**
  * 两种非法指针:
  *   1. 内核地址 0x00100000 —— 范围检查就该拒掉
@@ -2500,8 +2728,14 @@ void user_demo_init(void)
      * 的 demo 退出之后, 地址空间槽位足够同时容纳三个进程。
      */
     if (!create_user("u_pgrp",    u_pgrp,    7)) return;
+    /*
+     * u_session 会同时 fork 三个子进程 (会话测试的 d/e 顺序执行,
+     * 之后 A/C 同时活着, 最后 B), 放在优先级 8: 等前面所有 demo
+     * 退出、地址空间槽位全部空出来再跑。
+     */
+    if (!create_user("u_session", u_session, 8)) return;
 
-    printf("\n[DEMO] 19 user tasks created, each with its own L1 page table\n");
+    printf("\n[DEMO] 20 user tasks created, each with its own L1 page table\n");
 
     /*
      * 回收演示的驱动任务: 内核态, 优先级 30 (只比 IDLE 高)。
